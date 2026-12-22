@@ -30530,19 +30530,24 @@ mod round_into_wall {
     /// With `z = zc + r sin t` the integrand is smooth; the integral in `t` is the midpoint rule
     /// on 200000 points either side of the leg's top, z = 6, where `half` drops to 0.
     fn ball_rim_taken(r: f64, half: impl Fn(f64) -> f64) -> f64 {
-        const TOP: f64 = 6.0;
+        ball_rim_taken_under(r, 6.0, half)
+    }
+
+    /// [`ball_rim_taken`] for a leg whose top is at z = `top`.
+    fn ball_rim_taken_under(r: f64, top: f64, half: impl Fn(f64) -> f64) -> f64 {
         let zc = FLAT - r;
         let rc = ((BALL - r).powi(2) - zc * zc).sqrt();
         let z1 = zc * BALL / (BALL - r);
         let area = |z: f64| {
             let a = rc + (r * r - (z - zc).powi(2)).max(0.0).sqrt();
             let s = (BALL * BALL - z * z).sqrt();
-            let w = if z < TOP { half(z) } else { 0.0 };
+            let w = if z < top { half(z) } else { 0.0 };
             let held = |q: f64| w * (q * q - w * w).sqrt() + q * q * (w / q).asin();
             PI * (s * s - a * a) - (held(s) - held(a))
         };
         let between = |lo: f64, hi: f64| {
-            let (t0, t1) = (((lo - zc) / r).asin(), ((hi - zc) / r).asin());
+            // (at the flat the quotient is 1, to rounding)
+            let (t0, t1) = (((lo - zc) / r).asin(), ((hi - zc) / r).min(1.0).asin());
             let n = 200_000_u32;
             let h = (t1 - t0) / f64::from(n);
             (0..n)
@@ -30553,7 +30558,7 @@ mod round_into_wall {
                 .sum::<f64>()
                 * h
         };
-        let split = z1.max(TOP);
+        let split = z1.max(top);
         between(z1, split) + between(split, FLAT)
     }
 
@@ -30688,10 +30693,11 @@ mod round_into_wall {
     /// Beside a leg 6 wide that runs from one below the flat down to z = -16.5, under the ball:
     /// its bottom wall, the plane z = -16.5, passes 16.5 from the ball's middle. The round of 2
     /// reaches 1.24 under the sphere and the walls are carried on to a sphere of 15.66, which the
-    /// bottom wall never meets: the whole leg has nothing to end on there, and the round was
-    /// refused. The round touches the sphere at the height `5 x 17.4 / 15.4 = 5.65` and takes
+    /// bottom wall never meets. The offset that carries the whole leg on is refused (seen in
+    /// a run: it does not certify the loop of the moved face, `LoopGapUncertified`; not
+    /// derived), and the round was refused with it. The round touches the sphere at the height `5 x 17.4 / 15.4 = 5.65` and takes
     /// nothing off below the cone of rays through that circle. The leg's walls run along x, so
-    /// the plan parts the leg by a plane z = h, h from 3.695 to 4.6 (ops'
+    /// the plan parts the leg by a plane z = h, h under 4.6 (ops'
     /// `a_wall_on_a_sphere_is_planned_with_a_plane_behind_the_foot_the_round_reaches`), and the
     /// part above it is carried on alone: its walls are the leg's top and sides, which reach
     /// the sphere of 15.66, and the plane, which passes at most 4.6 from the middle.
@@ -30708,6 +30714,70 @@ mod round_into_wall {
         assert!(rel(expect, ball_rim_taken(2.0, |_| 0.0)) > 1e-4);
         assert!(rel(expect, ball_rim_taken(2.0, |_| 6.0)) > 1e-4);
         ball_rim_round_takes(&legged_ball(leg), 2.0, expect);
+    }
+
+    /// The leg of the test above with its top at z = 6.9, and a round of 0.86. The rolling
+    /// ball's centre is at the height 6.14, 16.54 from the middle: the round touches the sphere
+    /// at the height `6.14 x 17.4 / 16.54 = 6.459`, 0.44 under the leg's top, and takes nothing
+    /// off below that height. The plane that parts the leg stands under the foot the round
+    /// reaches, so the part above it holds all the round meets.
+    ///
+    /// The leg holds `|y| < 3` below its top at 6.9, for x > 0:
+    /// [`ball_rim_taken_under`]'s closed form with the half width 3.
+    #[test]
+    fn a_ball_flat_round_into_a_long_leg_close_under_the_rim_stops_on_its_walls() {
+        all_fixes();
+        let leg = make_box([0.0, -3.0, -16.5], [30.0, 6.0, 23.4]).unwrap();
+        let expect = ball_rim_taken_under(0.86, 6.9, |_| 3.0);
+        // the leg holds little of the ring, and well over the 1e-7 the volume is told to
+        let whole = ball_rim_taken_under(0.86, 6.9, |_| 0.0);
+        assert!(rel(expect, whole) > 1e-5, "{}", rel(expect, whole));
+        ball_rim_round_takes(&legged_ball(leg), 0.86, expect);
+    }
+
+    /// The leg that runs on under the ball, with a second prong beside it: a box from y = 3 to
+    /// 7 and z = -6 up to the plane `x + z = 18.55`, which is its top wall where it leaves the
+    /// ball (the box's own top, z = 6, ends inside the ball). That wall leans:
+    /// its normal (1, 0, 1) / sqrt 2 is 45 degrees from x, the line the other walls (normals
+    /// along y and z) run along. The prong lies under z = 2 on the sphere, behind any plane
+    /// that parts off the foot the round of 2 reaches (z above 4.695).
+    ///
+    /// The whole leg is not carried on (the test above). A part of it is carried on alone only
+    /// behind a plane along which every wall runs, so that no wall of the rest, carried on,
+    /// crosses the plane towards the round. The line nearest to square to all the normals is
+    /// in the xz plane. The normals along z and -z count once for each edge of the foot, `n`
+    /// of them, at least 3 (the leg's top and bottom, the prong's bottom), and with the leaning
+    /// one the sum of `n n^T` there is `[[0.5, 0.5], [0.5, n + 0.5]]`. For n = 3 its smallest
+    /// eigenvalue `2 - sqrt 2.5` has the vector (0.987, 0, -0.160), and the leaning normal is
+    /// `(0.987 - 0.160) / sqrt 2 = 0.585` along it; for more the vector nears x and the
+    /// number nears 0.707. That is over sin 15 = 0.259 for any n: no such line, no plane, and
+    /// the round is refused. (By the rules before this test the leg was parted by a skew
+    /// plane and the round built, the prong's wall not looked at.)
+    #[test]
+    fn a_ball_flat_round_into_a_long_leg_with_a_leaning_prong_is_refused() {
+        all_fixes();
+        let leg = make_box([0.0, -3.0, -16.5], [30.0, 6.0, 22.5]).unwrap();
+        let prong = make_box([0.0, 3.0, -6.0], [30.0, 4.0, 12.0]).unwrap();
+        // the half of space above the plane x + z = 18.55: a box turned 45 degrees about y,
+        // its lower face on the plane
+        let over = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 40.0]).unwrap();
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        over.transform(&[
+            [h, 0.0, -h, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [h, 0.0, h, 0.0],
+            [9.275, 0.0, 9.275, 1.0],
+        ])
+        .unwrap();
+        let prong = boolean(prong, over, BooleanOp::Subtract).unwrap().unwrap();
+        let leg = boolean(leg, prong, BooleanOp::Union).unwrap().unwrap();
+        let b = legged_ball(leg);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        // the prong's top is the plane: (16.55, 5, 2) is on it and on the sphere
+        let rim = ball_rim(&b);
+        let before = volume(&b);
+        let refused = blend(&b, Blend::Round, &rim, &[2.0], &[], Corners::Filled);
+        assert!(refused.is_err(), "took {}", before - volume(&b));
     }
 
     /// Beside a leg, with the flat narrowed by a round pocket of radius 15 about the axis, 0.5

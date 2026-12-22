@@ -42,7 +42,9 @@
 //! solid is then not carried on whole. The round takes material off only near the rim, so the
 //! plan also gives a plane along the walls behind the foot the round reaches
 //! ([`SphereWall::near`]): the application carries on the part of the solid on the rim's side
-//! of it alone, and sees in its result that the round ended there ([`on_near_cut_face`]).
+//! of it alone, and sees in its result that the round ended there ([`on_near_cut_face`]) and
+//! took nothing behind the plane. The plane is given only where every wall runs along one
+//! line, which it holds ([`walls_run`]): such walls, carried on, stay on their own side of it.
 //!
 //! | Rust          | What                                                                 |
 //! |---------------|----------------------------------------------------------------------|
@@ -1055,9 +1057,22 @@ const SAME_RAYS: f64 = 1e-9;
 /// ([`on_near_cut_face`]).
 const SAME_PLANE: f64 = 1e-6;
 
-/// The least length of the cross product of two walls' unit normals for the two to give the
-/// direction the walls run along ([`walls_run`]).
+/// The least length of the cross product of two walls' unit normals for the walls to have a
+/// direction they run along ([`walls_run`]): nearer to parallel, the walls are as one wall.
 const RUN_APART: f64 = 0.1;
+
+/// The most a wall's unit normal may have along the direction the walls run along
+/// ([`walls_run`]): the sine of 15 degrees. A wall further from that line is not along the
+/// others, and its solid carried on would not keep to one side of a plane along them.
+const RUN_SQUARE: f64 = 0.258_819_045_102_520_74;
+
+/// Steps of the power iteration in [`walls_run`]. A choice: the direction it gives is tested
+/// against every normal, whatever the steps left of it.
+const RUN_STEPS: u32 = 64;
+
+/// How many samples of a foot's edge the cut of [`SphereWall::near`] is placed from, for each
+/// one of [`SAMPLES`].
+const NEAR_FINER: u32 = 8;
 
 /// A wall standing on a sphere beside a picked edge, for the application to carry on into the
 /// ball (the module docs).
@@ -1090,13 +1105,16 @@ pub struct SphereWall {
     /// [`Self::depth`] under the sphere). It holds the direction the walls run along
     /// ([`walls_run`]), so it crosses them along their length, and stands [`SPHERE_BEHIND`]
     /// sizes behind the foot's points within the round's cone of rays ([`contact_rays`]) opened
-    /// by [`SPHERE_PAST`] sizes. A choice, from samples of the foot: that the round ends on the
+    /// by [`SPHERE_PAST`] sizes, and one step between the samples it is placed from further
+    /// (the foot is sampled [`NEAR_FINER`] times finer for it). A choice, from samples of the
+    /// foot: that the round ends on the
     /// near part is the application's to see, in what it builds. The rest of the wall stays on
     /// the part, and a round that reaches its foot is refused as running into it; a round that
     /// reaches past the plane under the sphere, within the wall carried on, leaves the near
-    /// part's cut face bare there ([`on_near_cut_face`]). (ARGUED for what the round takes
-    /// off within the wall carried on being in one piece: a piece of it wholly behind the plane
-    /// and under the sphere would not show.) `None` where the round's place is not known, the walls have no one direction,
+    /// part's cut face bare there ([`on_near_cut_face`]). The application also sees that the
+    /// round takes nothing behind the plane ([`NearCut::behind`]): walls that run along the
+    /// line the plane holds stay, carried on, on their own side of it, so nothing the round
+    /// takes lies within the rest of the wall carried on. `None` where the round's place is not known, the walls have no one direction,
     /// or the plane would take nothing off the foot.
     pub near: Option<NearCut>,
 }
@@ -1112,6 +1130,20 @@ pub struct NearCut {
     pub normal: Vec3,
     /// How far to sweep the rectangle along the normal: past the wall's box.
     pub reach: f64,
+    /// Where the rest of the wall, carried on, can lie under the sphere: a rectangle square
+    /// to the line the walls run along, to sweep along [`Self::along`] by
+    /// [`Self::length`]. Across that line it spans the wall's box behind the plane; along
+    /// it, from the box's outer end as far in as a line along the walls, from a point of
+    /// the rest's foot, goes deeper under the sphere, down to [`SphereWall::depth`]. That
+    /// is what the rest carried on is taken to be: a wall that passes the sphere of
+    /// `R - depth` by is carried on to where it is deepest and no further, not on through
+    /// the ball to its other side. Walls swept along the line hold their solid, carried on
+    /// so, within this. (From samples of the foot, one step between them allowed for.)
+    pub behind: [Point3; 4],
+    /// The unit direction the walls run along ([`walls_run`]), into the ball.
+    pub along: Vec3,
+    /// How far to sweep [`Self::behind`] along [`Self::along`].
+    pub length: f64,
 }
 
 impl SphereWall {
@@ -1125,33 +1157,51 @@ impl SphereWall {
     }
 }
 
-/// The direction walls with the unit outward `normals` run along: square to every normal, so
-/// along the cross product of each two, summed in the sense of the pair furthest from parallel.
-/// `None` where no two are [`RUN_APART`] from parallel. For walls swept along one line it is
-/// that line; for lofted ones a mean, which is a choice ([`SphereWall::near`]).
+/// The direction walls with the unit outward `normals` run along: the unit vector `d` for
+/// which the sum of `(n . d)^2` over the normals is least, where every normal is within
+/// [`RUN_SQUARE`] of square to it. `None` where no two normals are [`RUN_APART`] from parallel,
+/// or a normal is further from square: the walls have no one direction. For walls swept along
+/// one line it is that line, and for walls that lean about it by the same angle, all round,
+/// the line they lean about.
+///
+/// That `d` is the eigenvector of the smallest eigenvalue of `M`, the sum of `n n^T`. `M` is
+/// symmetric, and its adjugate (the rows `r1 x r2`, `r2 x r0`, `r0 x r1` of `M`'s rows) has
+/// the same eigenvectors with the products of the other two eigenvalues: its largest belongs
+/// to `M`'s smallest. So `d` is where the power iteration with the adjugate goes, from the
+/// adjugate's longest row (the first of equals). For walls swept along one line `M` has the
+/// eigenvalue 0, the adjugate is `d d^T` times a number and the start is `d` already. The
+/// test against every normal is what makes the answer hold: a start or a step count that left
+/// `d` short of the eigenvector gives a direction that is within the angle all the same, or
+/// none.
 fn walls_run(normals: &[Vec3]) -> Option<Vec3> {
-    let mut crosses = Vec::new();
-    for (i, a) in normals.iter().enumerate() {
-        for c in normals.iter().skip(i + 1) {
-            crosses.push(a.cross(*c));
-        }
-    }
-    let first = crosses
-        .iter()
-        .copied()
-        .max_by(|a, c| a.length().total_cmp(&c.length()))?;
-    // (a length that is no number gives no unit vector below)
-    if first.length() < RUN_APART {
+    let apart = normals.iter().enumerate().any(|(i, a)| {
+        normals
+            .iter()
+            .skip(i + 1)
+            .any(|c| a.cross(*c).length() >= RUN_APART)
+    });
+    if !apart {
         return None;
     }
-    let sum = crosses.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, c| {
-        if c.dot(first) < 0.0 {
-            sum - *c
-        } else {
-            sum + *c
-        }
+    let zero = Vec3::new(0.0, 0.0, 0.0);
+    let rows = normals.iter().fold([zero; 3], |[x, y, z], n| {
+        [x + *n * n.x, y + *n * n.y, z + *n * n.z]
     });
-    sum.unitize().ok()
+    let [r0, r1, r2] = rows;
+    let adjugate = [r1.cross(r2), r2.cross(r0), r0.cross(r1)];
+    let mut d = adjugate
+        .iter()
+        .fold(zero, |d, a| if a.length() > d.length() { *a } else { d })
+        .unitize()
+        .ok()?;
+    for _ in 0..RUN_STEPS {
+        let [a0, a1, a2] = adjugate;
+        d = Vec3::new(a0.dot(d), a1.dot(d), a2.dot(d)).unitize().ok()?;
+    }
+    normals
+        .iter()
+        .all(|n| n.dot(d).abs() <= RUN_SQUARE)
+        .then_some(d)
 }
 
 /// The sphere face `f` lies on exactly, its centre and radius, where the material beside the
@@ -1495,8 +1545,25 @@ fn sphere_wall(
     if !(low.is_finite() && low > step) {
         return Ok(None);
     }
+    // the feet sampled finer, and the longest step between those samples, for the cut
+    let mut finer = Vec::new();
+    let mut fine = 0.0_f64;
+    if rays.is_some() {
+        let count = SAMPLES * NEAR_FINER;
+        for &g in &feet {
+            let mut last: Option<Point3> = None;
+            for i in 0..=count {
+                let p = edge_point(k, b, g, f64::from(i) / f64::from(count))?;
+                if let Some(last) = last {
+                    fine = fine.max((p - last).length());
+                }
+                last = Some(p);
+                finer.push(p);
+            }
+        }
+    }
     // the cut that parts the foot the round reaches from the rest
-    let cut = || -> Option<(Point3, Vec3)> {
+    let cut = || -> Option<(Point3, Vec3, Vec3)> {
         let (axis, angle) = rays?;
         let run = walls_run(&normals)?;
         // towards the rim along the sphere at the foot's middle: towards the cone's axis. The
@@ -1511,7 +1578,11 @@ fn sphere_wall(
         };
         let cosine = det::cos((angle + SPHERE_PAST * size / radius).min(crate::math::PI));
         let height = |p: &Point3| (*p - center).dot(normal);
-        let reached = points
+        // the foot between two samples is no further from one of them than they are apart
+        // (ARGUED: for an edge that is, between two samples, no longer than twice their
+        // distance), so no lower than `fine` under it: the cut is placed under the foot
+        // the round reaches, not under its samples
+        let reached = finer
             .iter()
             .filter(|p| {
                 let from = **p - center;
@@ -1519,10 +1590,13 @@ fn sphere_wall(
             })
             .map(height)
             .fold(f64::INFINITY, f64::min);
-        let at = reached - SPHERE_BEHIND * size;
+        let at = reached - SPHERE_BEHIND * size - fine;
         // (a filter on the samples: a cut that takes nothing off the foot is not made)
-        (at.is_finite() && points.iter().any(|p| height(p) < at))
-            .then_some((center + normal * at, normal))
+        (at.is_finite() && points.iter().any(|p| height(p) < at)).then_some((
+            center + normal * at,
+            normal,
+            run,
+        ))
     };
     let cut = cut();
     let grow = SPHERE_BOX * size + step;
@@ -1537,10 +1611,11 @@ fn sphere_wall(
     let height = radius + grow - (low - grow);
     // the cut's half of space: from a square in its plane about the point `at`, past the box's
     // farthest corner from it on every side
-    let near = cut.and_then(|(at, normal)| {
+    let near = cut.and_then(|(at, normal, run)| {
         let [c0, c1, c2, c3] = box_corners;
         let top = up * height;
-        let reach = [c0, c1, c2, c3, c0 + top, c1 + top, c2 + top, c3 + top]
+        let box_all = [c0, c1, c2, c3, c0 + top, c1 + top, c2 + top, c3 + top];
+        let reach = box_all
             .into_iter()
             .map(|c| (c - at).length())
             .fold(0.0, f64::max)
@@ -1553,10 +1628,63 @@ fn sphere_wall(
             at + u * reach + v * reach,
             at - u * reach + v * reach,
         ];
+        // behind the plane, where the rest of the wall carried on can lie: across the walls'
+        // line the box's extent; along it from the box's outer end inwards, as far as a line
+        // along the walls from a point of the rest's foot goes deeper under the sphere, down
+        // to `depth`. A line that leaves the sphere at a point `c` along itself from the
+        // middle passes `m` from the middle, `m^2 = R^2 - c^2`. With `h^2 = R^2 - (R -
+        // depth)^2`, half the chord that touches the sphere of `R - depth`: for `c > h` the
+        // line reaches that sphere after `c - sqrt(c^2 - h^2)`, and for `c <= h` it passes it
+        // by and is deepest after `c`. Either is at most `h`. (From the finer samples, each
+        // allowed one step: ARGUED, as the cut's place is.)
+        let out = if run.dot(up) < 0.0 { run * -1.0 } else { run };
+        let half = (2.0 * radius * depth - depth * depth).max(0.0).sqrt();
+        let innermost = finer
+            .iter()
+            .filter(|p| (**p - at).dot(normal) <= fine)
+            .map(|p| {
+                let c = (*p - center).dot(out);
+                let within = if c - fine > half {
+                    (c - fine) - ((c - fine) * (c - fine) - half * half).sqrt()
+                } else {
+                    (c + fine).clamp(0.0, half)
+                };
+                within - (*p - at).dot(out)
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
+            + fine;
+        if !innermost.is_finite() {
+            return None;
+        }
+        let across = out.cross(normal);
+        let (left, right) = box_all
+            .into_iter()
+            .map(|c| (c - at).dot(across))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            });
+        let outer = box_all
+            .into_iter()
+            .map(|c| (c - at).dot(out))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let start = at + out * outer;
+        let behind = [
+            start + across * left,
+            start + across * right,
+            start + across * right - normal * reach,
+            start + across * left - normal * reach,
+        ];
+        let length = outer + innermost;
+        if !(length > 0.0 && right > left) {
+            return None;
+        }
         Some(NearCut {
             corners,
             normal,
             reach,
+            behind,
+            along: out * -1.0,
+            length,
         })
     });
     Ok(Some(SphereWall {
@@ -1635,4 +1763,65 @@ pub fn on_near_cut_face(k: &Kernel, b: &Brep, wall: &SphereWall) -> Result<bool>
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sine and cosine of 10 degrees.
+    const S10: f64 = 0.173_648_177_666_930_33;
+    const C10: f64 = 0.984_807_753_012_208;
+
+    fn along(d: Option<Vec3>, axis: Vec3) -> bool {
+        d.is_some_and(|d| d.cross(axis).length() < 1e-12)
+    }
+
+    /// Walls swept along x, with normals along y and z, run along x: `M` is diag(0, 2, 2).
+    #[test]
+    fn walls_swept_along_a_line_run_along_it() {
+        let v = Vec3::new;
+        let normals = [
+            v(0.0, 0.0, 1.0),
+            v(0.0, 1.0, 0.0),
+            v(0.0, -1.0, 0.0),
+            v(0.0, 0.0, -1.0),
+        ];
+        assert!(along(walls_run(&normals), v(1.0, 0.0, 0.0)));
+    }
+
+    /// Four walls that lean 10 degrees in about z, all round, run along z: `M` is
+    /// diag(2 cos^2, 2 cos^2, 4 sin^2) = diag(1.94, 1.94, 0.12), smallest along z, and each
+    /// normal has sin 10 = 0.174 along z, under [`RUN_SQUARE`].
+    #[test]
+    fn walls_that_lean_about_a_line_all_round_run_along_it() {
+        let v = Vec3::new;
+        let normals = [
+            v(C10, 0.0, S10),
+            v(0.0, C10, S10),
+            v(-C10, 0.0, S10),
+            v(0.0, -C10, S10),
+        ];
+        assert!(along(walls_run(&normals), v(0.0, 0.0, 1.0)));
+    }
+
+    /// A bar along x whose end wall stands with its sides (normals z, y, -y and -x) has no
+    /// direction: whatever the line, one of z, y and x is at least `1 / sqrt 3 = 0.577` along
+    /// it. Two walls 5 degrees apart (the cross product 0.087 long) have none either.
+    #[test]
+    fn walls_with_no_line_square_to_all_their_normals_have_no_run() {
+        let v = Vec3::new;
+        let bar = [
+            v(0.0, 0.0, 1.0),
+            v(0.0, 1.0, 0.0),
+            v(0.0, -1.0, 0.0),
+            v(-1.0, 0.0, 0.0),
+        ];
+        assert_eq!(walls_run(&bar), None);
+        let close = [
+            v(1.0, 0.0, 0.0),
+            v(0.996_194_698_091_745_5, 0.087_155_742_747_658_17, 0.0),
+        ];
+        assert_eq!(walls_run(&close), None);
+    }
 }

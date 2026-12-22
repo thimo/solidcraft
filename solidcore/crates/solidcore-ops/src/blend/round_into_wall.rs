@@ -21,6 +21,20 @@
 //! plan's plane ([`SphereWall::near`]); the rest of the wall stays on the part through the
 //! blend, which is refused if it runs into it, and the result has no face on that plane, or
 //! the round reached past it under the sphere and nothing is built.
+//!
+//! The part is enough where the walls run along one line `d` and the plane holds `d`, which is
+//! when the plan gives a plane. The wall's solid carried on is then the walls' cross-section
+//! swept on along `d`: the near part carried on and the rest carried on, each on its own side
+//! of the plane. (The rest has walls that never reach the round's depth under the sphere, or
+//! the whole would have been carried on: such a wall is taken as carried on to where it is
+//! deepest, not on through the ball.) After the round is built, what the body had behind the plane, where the rest
+//! carried on can lie ([`solidcore::blend::round_into_wall::NearCut::behind`]), less what it
+//! has there now is seen to be empty (a boolean; one that fails refuses the round). So the
+//! round took nothing within the rest carried on, and what it took in front of the plane is
+//! cut by the near part carried on as it would be by the whole. The plan takes each wall's
+//! direction from its normal at the middle of its foot, within 15 degrees of square to `d`.
+//! (ARGUED for walls that are not swept along `d` exactly, lofted ones: within that angle a
+//! wall of the rest, carried on, may cross the plane, and one normal does not bound a wall.)
 
 use solidcore::blend::round_into_wall::{
     on_feet, on_near_cut_face, plan, plan_on_spheres, sphere_faces, SphereWall, WallColumn,
@@ -551,6 +565,12 @@ fn build(
         return Ok(None);
     };
     let sizes = vec![size; at.len()];
+    // the body before the round, to see what the round takes behind a parted wall's plane
+    let before = if parted.is_empty() {
+        None
+    } else {
+        Some(without.copy()?)
+    };
     // the caller's judge is asked of the body it keeps, the walls given back ([`done`] below)
     let inner = BlendOptions {
         judge: None,
@@ -585,6 +605,28 @@ fn build(
         }
         Ok(Ok::<_, Error>(()))
     })??;
+    // a wall carried on in part: the round takes nothing behind the plane that parted it (the
+    // module docs). What the body had there before the round, less the body after it, is
+    // empty; a boolean that cannot say so refuses the round
+    if let Some(before) = before {
+        for wall in &parted {
+            let Some(cut) = wall.near else {
+                return Ok(None);
+            };
+            let behind = swept(&rectangle(cut.behind), cut.along, cut.length)?;
+            let had = match crate::boolean::boolean(before.copy()?, behind, BooleanOp::Intersect) {
+                Ok(Some(had)) => had,
+                Ok(None) => continue,
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            match crate::boolean::boolean(had, without.copy()?, BooleanOp::Subtract) {
+                Ok(None) => {}
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Ok(Some(_)) | Err(_) => return Ok(None),
+            }
+        }
+    }
     // the part's material within each column given back
     let mut out = without;
     for kept in back.into_iter().chain(leaning) {
@@ -880,9 +922,15 @@ mod tests {
     /// round further along the sphere is `1 / 17.4` radians: the foot's points within 74.35
     /// degrees of the axis, above `17.4 cos 74.35 = 4.695`, are those the round reaches. A leg
     /// along x has walls whose normals are along y and z, so the walls run along x; the rim is
-    /// towards +z, and the plane is z = h with its normal up, half a round (1) under the
-    /// lowest sampled point of the foot above 4.695. The foot's sides are sampled in 16 steps
-    /// each, less than 0.9 apart in height, so h is from 3.695 to 4.6.
+    /// towards +z, and the plane is z = h with its normal up, half a round (1) and one step
+    /// between samples under the lowest sampled point of the foot above 4.695. The foot's
+    /// edges are 12.3 long (the arc over a chord of 12 on a circle of radius 16.33) and
+    /// sampled in 128 steps for this, the samples from 12 / 128 = 0.094 to 0.1125 apart (a
+    /// sixth over the even step, allowed for the edge's own parameter). So h is from
+    /// `3.695 - 0.1125` to `3.695 + 0.1125 - 0.094`: 3.5825 to 3.714. Placed from the 16
+    /// samples the box is made of, the plane came out up to 0.9 higher, above foot the round
+    /// reaches. (An edge the sphere's seam parts in two has steps of half the size, within
+    /// the same bounds.)
     ///
     /// - A leg 12 square, from z = -6 to 6: the plane, as above.
     /// - A leg from z = 4.5 to 6: no point of its foot is under such a plane, none.
@@ -893,7 +941,7 @@ mod tests {
     /// centre is 2 off the cone and 15.4 from the middle, so the contact with the sphere is
     /// `asin(2 / 15.4) = 7.46` degrees from the cone, on the leg's side,
     /// `acos(7 / 17.4) + 7.46 = 73.74` degrees from the axis: the foot is reached above
-    /// `17.4 cos(73.74 + 3.29) = 3.905`, and h is from 2.905 to 3.81.
+    /// `17.4 cos(73.74 + 3.29) = 3.905`, and h is from `2.905 - 0.1125` to `2.905 + 0.0185`.
     #[test]
     fn a_wall_on_a_sphere_is_planned_with_a_plane_behind_the_foot_the_round_reaches() {
         session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -963,8 +1011,8 @@ mod tests {
                     // the rectangle lies in the plane z = h
                     for at in cut.corners {
                         assert!(
-                            at.z >= least - 1e-9 && at.z <= least + 0.9,
-                            "case {i}: {at:?}, expected from {least}"
+                            at.z >= least - 0.1125 && at.z <= least + 0.0185,
+                            "case {i}: {at:?}, expected about {least}"
                         );
                     }
                 }
