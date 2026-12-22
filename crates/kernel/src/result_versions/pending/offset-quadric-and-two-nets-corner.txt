@@ -1,0 +1,1 @@
+offset: faces moved at a corner of a quadric and two spline faces, or of a sphere and a plane touching a cylinder along a straight edge, are built, where the move was refused for want of a bound on the corner's reach

@@ -30660,12 +30660,18 @@ mod round_into_wall {
         assert!(rel(volume(b), before) < 1e-12);
     }
 
-    /// Where the leg cannot be carried on into the ball the refusal stands: its four walls a loft
-    /// bulging through three squares, of half sides 6 at x = 10 and 30 and 6.4 at x = 20, whose
-    /// extension the offset refuses (it has no certified bound). The top of its foot, at 6.35 or
-    /// less, is above the round's contact line and below the flat.
+    /// Beside a leg whose four walls are a loft bulging through three squares, of half sides 6
+    /// at x = 10 and 30 and 6.4 at x = 20: the walls are splines, transverse at the corners,
+    /// and meet the ball's sphere moved inwards where a corner's curve crosses it. The round
+    /// stops on the walls.
+    ///
+    /// The loft of degree 2 through the three squares, as far apart, has the half side
+    /// `h(x) = 6.4 - 0.4 ((x - 20) / 10)^2`, the parabola through the three; its volume,
+    /// `integral of 4 h^2 = 80 (6.4^2 - 2 x 6.4 x 0.4 / 3 + 0.4^2 / 5)`, is asserted so
+    /// that the loft is this one. The top of its foot, at 6.35 or less, is above the round's
+    /// contact line and below the flat.
     #[test]
-    fn a_ball_flat_round_into_a_lofted_leg_is_still_refused() {
+    fn a_ball_flat_round_into_a_bulging_lofted_leg_stops_on_its_walls() {
         all_fixes();
         let square = |x: f64, h: f64| {
             let p = [[x, h, h], [x, -h, h], [x, -h, -h], [x, h, -h]];
@@ -30678,7 +30684,25 @@ mod round_into_wall {
         };
         let sections = [square(10.0, 6.0), square(20.0, 6.4), square(30.0, 6.0)];
         let leg = solidcore_ops::sweep::loft(&sections, 2, true).unwrap();
-        ball_rim_round_is_refused(&legged_ball(leg));
+        let bulged = 80.0 * (6.4 * 6.4 - 2.0 * 6.4 * 0.4 / 3.0 + 0.4 * 0.4 / 5.0);
+        assert!(
+            rel(volume(&leg), bulged) < 1e-9,
+            "{} {bulged}",
+            volume(&leg)
+        );
+        let (rings, heights) = flat_rings(2.0);
+        let expect = rim_taken(&rings, heights, &[], &|x, z| {
+            let h = 6.4 - 0.4 * ((x - 20.0) / 10.0).powi(2);
+            (z.abs() < h).then_some((-h, h))
+        });
+        let b = legged_ball(leg);
+        let got = ball_rim_round(&b, 2.0);
+        let within = fitted(&b, 2.0, 8.0 * 6.4);
+        assert!(ball_rim_taken(2.0, |_| 0.0) - expect > 20.0 * within);
+        assert!(
+            (got - expect).abs() < within,
+            "took {got}, expected {expect} within {within}"
+        );
     }
 
     /// Where the box round the leg's foot holds another piece of the part outside the ball, the
@@ -30691,6 +30715,455 @@ mod round_into_wall {
         let beside = make_box([5.0, 7.0, -6.0], [20.0, 12.0, 12.0]).unwrap();
         let b = boolean(ball, beside, BooleanOp::Union).unwrap().unwrap();
         ball_rim_round_is_refused(&b);
+    }
+
+    /// The integral of `f` from `a` to `b`: Simpson's rule on each of 32 equal parts, each
+    /// halved until the rule on its two halves differs from the rule on the whole by no more
+    /// than 15 times its share of `eps` (Richardson's estimate of the halves' error is a
+    /// fifteenth of that difference, and is added), or 40 times. The equal parts keep a narrow
+    /// bump from being stepped over; a kink or a jump of `f` costs halvings about it.
+    fn integral(f: &dyn Fn(f64) -> f64, a: f64, b: f64, eps: f64) -> f64 {
+        fn part(f: &dyn Fn(f64) -> f64, x: [f64; 3], y: [f64; 3], eps: f64, depth: u32) -> f64 {
+            let ([a, m, b], [fa, fm, fb]) = (x, y);
+            let (lm, rm) = ((a + m) / 2.0, (m + b) / 2.0);
+            let (flm, frm) = (f(lm), f(rm));
+            let whole = (b - a) / 6.0 * (fa + 4.0 * fm + fb);
+            let left = (m - a) / 6.0 * (fa + 4.0 * flm + fm);
+            let right = (b - m) / 6.0 * (fm + 4.0 * frm + fb);
+            let error = (left + right - whole) / 15.0;
+            if depth == 0 || error.abs() <= eps {
+                return left + right + error;
+            }
+            part(f, [a, lm, m], [fa, flm, fm], eps / 2.0, depth - 1)
+                + part(f, [m, rm, b], [fm, frm, fb], eps / 2.0, depth - 1)
+        }
+        const PARTS: u32 = 32;
+        let h = (b - a) / f64::from(PARTS);
+        (0..PARTS)
+            .map(|i| {
+                let (p, q) = (a + f64::from(i) * h, a + f64::from(i + 1) * h);
+                let m = (p + q) / 2.0;
+                part(f, [p, m, q], [f(p), f(m), f(q)], eps / f64::from(PARTS), 40)
+            })
+            .sum()
+    }
+
+    /// The ranges of the distance from the z axis a rim's round takes off at a height: two at
+    /// most, an empty one with equal ends.
+    type Rings = [(f64, f64); 2];
+
+    /// What a round of a rim about the z axis takes off, less what a leg along +x holds: at
+    /// each height z of `heights` the round takes the `rings(z)`, and the leg holds the points
+    /// with `x > 0` whose y lies in `chord(x, z)`, the leg's section at x cut at the height z.
+    ///
+    /// A ring from `a` to `s` has the area `pi (s^2 - a^2)`. At an x the ring holds the y with
+    /// `a^2 - x^2 < y^2 < s^2 - x^2`, two ranges either side of the axis, and the leg's part of
+    /// it is as long as they overlap the chord; that length is integrated over x, from 0 to
+    /// `a` and from `a` to `s` (the ranges' ends are square roots that start there), and the
+    /// areas over z between the ends of `heights` and the `breaks` (heights at which the
+    /// rings or the leg change form), by [`integral`] to 1e-10 and 1e-9 a piece.
+    fn rim_taken(
+        rings: &dyn Fn(f64) -> Rings,
+        heights: (f64, f64),
+        breaks: &[f64],
+        chord: &dyn Fn(f64, f64) -> Option<(f64, f64)>,
+    ) -> f64 {
+        let overlap = |a: (f64, f64), b: (f64, f64)| (a.1.min(b.1) - a.0.max(b.0)).max(0.0);
+        let area = |z: f64| {
+            rings(z)
+                .into_iter()
+                .filter(|(a, s)| a < s)
+                .map(|(a, s)| {
+                    let held = |x: f64| {
+                        let Some(within) = chord(x, z) else {
+                            return 0.0;
+                        };
+                        let lo = (a * a - x * x).max(0.0).sqrt();
+                        let hi = (s * s - x * x).max(0.0).sqrt();
+                        overlap(within, (lo, hi)) + overlap(within, (-hi, -lo))
+                    };
+                    PI * (s * s - a * a)
+                        - integral(&held, 0.0, a, 1e-10)
+                        - integral(&held, a, s, 1e-10)
+                })
+                .sum::<f64>()
+        };
+        let mut cuts = vec![heights.0];
+        cuts.extend(breaks.iter().filter(|z| heights.0 < **z && **z < heights.1));
+        cuts.push(heights.1);
+        cuts.windows(2)
+            .map(|w| integral(&area, w[0], w[1], 1e-9))
+            .sum()
+    }
+
+    /// The rings a round `r` of the flat's rim takes off [`legged_ball`] and their heights, as
+    /// [`ball_rim_taken`] derives them: from the rolling ball, `rc + sqrt(r^2 - (z - zc)^2)`,
+    /// to the sphere, `sqrt(BALL^2 - z^2)`, between the contact's height `z1` and the flat.
+    fn flat_rings(r: f64) -> (impl Fn(f64) -> Rings, (f64, f64)) {
+        let zc = FLAT - r;
+        let rc = ((BALL - r).powi(2) - zc * zc).sqrt();
+        let z1 = zc * BALL / (BALL - r);
+        let rings = move |z: f64| {
+            let a = rc + (r * r - (z - zc).powi(2)).max(0.0).sqrt();
+            [(a, (BALL * BALL - z * z).sqrt()), (0.0, 0.0)]
+        };
+        (rings, (z1, FLAT))
+    }
+
+    /// The range of y the line at the height z holds of a rectangle of half sides `half` (along
+    /// y and z) with corners rounded at `c`, turned by `turn` about its middle and then scaled
+    /// by `scale`; `None` where the line passes it by.
+    ///
+    /// The rectangle is the union of two rectangles, each `c` short of it one way, and four
+    /// discs of radius `c` in its corners. In its own frame the line is `o + y d`, with
+    /// `o = (z sin, z cos) / scale` and `d = (cos, -sin) / scale`: it holds a rectangle
+    /// between the larger of its entries into the two strips and the smaller of its exits,
+    /// and a disc about `m` between the roots of `|o - m + y d|^2 = c^2`. The shape is convex,
+    /// so the union of those ranges is one range.
+    fn rounded_chord(half: [f64; 2], c: f64, turn: f64, scale: f64, z: f64) -> Option<(f64, f64)> {
+        let (sn, cs) = turn.sin_cos();
+        let o = [z * sn / scale, z * cs / scale];
+        let d = [cs / scale, -sn / scale];
+        let inner = [half[0] - c, half[1] - c];
+        let mut held: Option<(f64, f64)> = None;
+        let mut take = |lo: f64, hi: f64| {
+            if lo <= hi {
+                held = Some(held.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+            }
+        };
+        for sides in [[half[0], inner[1]], [inner[0], half[1]]] {
+            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+            for i in 0..2 {
+                if d[i] == 0.0 {
+                    if o[i].abs() > sides[i] {
+                        hi = f64::NEG_INFINITY;
+                    }
+                } else {
+                    let (p, q) = ((-sides[i] - o[i]) / d[i], (sides[i] - o[i]) / d[i]);
+                    lo = lo.max(p.min(q));
+                    hi = hi.min(p.max(q));
+                }
+            }
+            take(lo, hi);
+        }
+        if c > 0.0 {
+            let dd = d[0] * d[0] + d[1] * d[1];
+            for m in [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]] {
+                let v = [o[0] - m[0] * inner[0], o[1] - m[1] * inner[1]];
+                let b = v[0] * d[0] + v[1] * d[1];
+                let disc = b * b - dd * (v[0] * v[0] + v[1] * v[1] - c * c);
+                if disc >= 0.0 {
+                    take((-b - disc.sqrt()) / dd, (-b + disc.sqrt()) / dd);
+                }
+            }
+        }
+        held
+    }
+
+    /// A rectangle of half sides `half` (along y and z) with corners rounded at `c` (sharp
+    /// for 0), in the plane at `x`, turned by `turn` about the x axis: its four sides, and
+    /// its four corner arcs between them, from its side of +z round by -y.
+    ///
+    /// Not turned, the arcs are circles, and a loft's walls through them planes and cylinders.
+    /// Turned, each arc is the same quarter circle as a rational quadratic spline from the
+    /// very point one side ends at to the very point the next starts at (its middle control
+    /// point the rectangle's corner, at the weight `cos(45°)`), so that the walls through an
+    /// arc and through the side beside it share their boundary row number for number: the
+    /// offset certifies where two tangent spline walls meet a third face only on such a row.
+    fn rounded_section(x: f64, half: [f64; 2], c: f64, turn: f64) -> Vec<Curve> {
+        let (sn, cs) = (det::sin(turn), det::cos(turn));
+        let at = |(y, z): (f64, f64)| [x, y * cs - z * sn, y * sn + z * cs];
+        let [h, v] = half;
+        let (i, j) = (h - c, v - c);
+        let weighted = |p: [f64; 3], w: f64| [p[0], p[1], p[2], w];
+        let line = |a, b| {
+            if turn == 0.0 {
+                return Curve::Line {
+                    start: at(a),
+                    end: at(b),
+                };
+            }
+            Curve::Nurbs {
+                degree: 1,
+                points: vec![weighted(at(a), 1.0), weighted(at(b), 1.0)],
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+            }
+        };
+        let arc = |from, corner, to, m: (f64, f64), quarter: f64| {
+            if turn == 0.0 {
+                return Curve::Arc {
+                    center: at(m),
+                    axis: [1.0, 0.0, 0.0],
+                    reference: [0.0, 1.0, 0.0],
+                    radius: c,
+                    start: quarter * std::f64::consts::FRAC_PI_2,
+                    end: (quarter + 1.0) * std::f64::consts::FRAC_PI_2,
+                };
+            }
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    weighted(at(from), 1.0),
+                    weighted(at(corner), std::f64::consts::FRAC_1_SQRT_2),
+                    weighted(at(to), 1.0),
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }
+        };
+        let mut loop_ = Vec::new();
+        for (side, corner) in [
+            (
+                line((i, v), (-i, v)),
+                arc((-i, v), (-h, v), (-h, j), (-i, j), 1.0),
+            ),
+            (
+                line((-h, j), (-h, -j)),
+                arc((-h, -j), (-h, -v), (-i, -v), (-i, -j), 2.0),
+            ),
+            (
+                line((-i, -v), (i, -v)),
+                arc((i, -v), (h, -v), (h, -j), (i, -j), 3.0),
+            ),
+            (
+                line((h, -j), (h, j)),
+                arc((h, j), (h, v), (i, v), (i, j), 0.0),
+            ),
+        ] {
+            loop_.push(side);
+            if c > 0.0 {
+                loop_.push(corner);
+            }
+        }
+        loop_
+    }
+
+    /// Where the legs of [`lofted_leg`] start and end along x.
+    const LEG: (f64, f64) = (10.0, 30.0);
+
+    /// A leg lofted straight (degree 1) from [`rounded_section`] at x = 10 to the same section
+    /// turned by `turn` at x = 30, and the chord of its section at an x and a height
+    /// ([`rim_taken`]).
+    ///
+    /// The loft joins each point p of the first section to its turned copy `R p` by a straight
+    /// line, so at `x = 10 + 20 t` its section is `((1 - t) I + t R) p`: the first section
+    /// turned by the angle of `(1 - t + t cos, t sin)` and scaled by its length. The lines run
+    /// on the same way within the ball, where the leg's walls are carried on. The section's
+    /// area grows with the square of that length, whose mean over the leg is
+    /// `(2 + cos turn) / 3`: the leg's volume is asserted against it, so that the loft is this
+    /// one.
+    fn lofted_leg(
+        half: [f64; 2],
+        c: f64,
+        turn: f64,
+    ) -> (Body, impl Fn(f64, f64) -> Option<(f64, f64)>) {
+        let sections = [
+            rounded_section(LEG.0, half, c, 0.0),
+            rounded_section(LEG.1, half, c, turn),
+        ];
+        let leg = solidcore_ops::sweep::loft(&sections, 1, true).unwrap();
+        let area = 4.0 * half[0] * half[1] - (4.0 - PI) * c * c;
+        let expect = area * (LEG.1 - LEG.0) * (2.0 + turn.cos()) / 3.0;
+        assert!(
+            rel(volume(&leg), expect) < 1e-9,
+            "{} {expect}",
+            volume(&leg)
+        );
+        let chord = move |x: f64, z: f64| {
+            let t = (x - LEG.0) / (LEG.1 - LEG.0);
+            let (re, im) = (1.0 - t + t * turn.cos(), t * turn.sin());
+            rounded_chord(half, c, im.atan2(re), re.hypot(im), z)
+        };
+        (leg, chord)
+    }
+
+    /// The round `r` of the rim on `b` ([`ball_rim`]): built, valid and one solid. What it
+    /// takes off.
+    fn ball_rim_round(b: &Body, r: f64) -> f64 {
+        let before = volume(b);
+        let rim = ball_rim(b);
+        blend(b, Blend::Round, &rim, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{r}");
+        before - volume(b)
+    }
+
+    /// How far what a round `r` takes beside a leg with spline walls may be from the exact
+    /// volume: the round ends on the walls in fitted curves, so its faces over the leg lie
+    /// within the body's tolerance (a distance) of the exact ones, and they are no more than
+    /// the leg's `perimeter` across and half a circle of `r` along.
+    fn fitted(b: &Body, r: f64, perimeter: f64) -> f64 {
+        b.tolerance().unwrap() * perimeter * PI * r
+    }
+
+    /// [`rim_taken`] is [`ball_rim_taken`] beside the square leg, whose section holds
+    /// `|y| < 6` below its top at 6: the two integrate the same solid in different ways (the
+    /// leg's part of each ring in closed form there, by its chords here).
+    #[test]
+    fn the_rim_integral_by_chords_agrees_with_the_closed_form_beside_the_square_leg() {
+        let (rings, heights) = flat_rings(2.0);
+        let by_chords = rim_taken(&rings, heights, &[6.0], &|_, z| {
+            (z < 6.0).then_some((-6.0, 6.0))
+        });
+        let closed = ball_rim_taken(2.0, |_| 6.0);
+        assert!(rel(by_chords, closed) < 1e-9, "{by_chords} {closed}");
+    }
+
+    /// Beside a leg lofted straight through two rectangles 10 by 12 with corners rounded at
+    /// 2: its walls are planes and cylinders touching along straight lines, which meet the
+    /// ball's sphere moved inwards where those lines cross it. The round stops on the walls;
+    /// the corner's cylinder, below the top at 6 over `3 < |y| < 5`, gives back less than a
+    /// square corner would.
+    #[test]
+    fn a_ball_flat_round_into_a_leg_lofted_through_rounded_rectangles_stops_on_its_walls() {
+        all_fixes();
+        let (leg, chord) = lofted_leg([5.0, 6.0], 2.0, 0.0);
+        let (rings, heights) = flat_rings(2.0);
+        let expect = rim_taken(&rings, heights, &[6.0], &chord);
+        // between the whole ring and the ring less a square leg as wide
+        assert!(expect < ball_rim_taken(2.0, |_| 0.0) - 1e-3);
+        assert!(expect > ball_rim_taken(2.0, |_| 5.0) + 1e-3);
+        let b = legged_ball(leg);
+        let got = ball_rim_round(&b, 2.0);
+        assert!(rel(got, expect) < 1e-7, "took {got}, expected {expect}");
+    }
+
+    /// Beside a leg lofted with a twist: from a square of half side 6 at x = 10 to the same
+    /// square turned by half a radian at x = 30, its corners sharp, rounded at 1 or rounded
+    /// at 2. Its walls are splines (ruled, each line joining a point to its turned copy),
+    /// transverse at a sharp corner and tangent along a shared line at a rounded one; they
+    /// meet the ball's sphere moved inwards where the corner's line, or the shared one,
+    /// crosses it. The round stops on the walls.
+    #[test]
+    fn a_ball_flat_round_into_a_twisted_lofted_leg_stops_on_its_walls() {
+        all_fixes();
+        let (rings, heights) = flat_rings(2.0);
+        let whole = ball_rim_taken(2.0, |_| 0.0);
+        for c in [0.0, 1.0, 2.0] {
+            let (leg, chord) = lofted_leg([6.0, 6.0], c, 0.5);
+            let expect = rim_taken(&rings, heights, &[], &chord);
+            let b = legged_ball(leg);
+            let got = ball_rim_round(&b, 2.0);
+            let within = fitted(&b, 2.0, 48.0);
+            // the leg gives back many times what the fit may hide
+            assert!(
+                whole - expect > 20.0 * within,
+                "{c}: {whole} {expect} {within}"
+            );
+            assert!(
+                (got - expect).abs() < within,
+                "{c}: took {got}, expected {expect} within {within}"
+            );
+        }
+    }
+
+    /// The ball of [`legged_ball`] with a dish in place of the flat, joined with `leg`: a
+    /// cone about the z axis, its apex down at z = `APEX`, through the flat's rim (so the rim
+    /// is where it was, at the height [`FLAT`]), is cut out of the ball. The cone is turned
+    /// so that its seam runs up the side of +y: the rim is in two edges, as [`ball_rim`]
+    /// picks them.
+    fn dished_ball(leg: Body) -> Body {
+        let rho = (BALL * BALL - FLAT * FLAT).sqrt();
+        // the cone from its apex up to twice the rim's radius, twice as far above the apex
+        let cone = make_cone([0.0; 3], 2.0 * rho, 0.0, 2.0 * (FLAT - APEX)).unwrap();
+        // x to y, y to x, z down; then the base up to APEX + 2 (FLAT - APEX)
+        cone.transform(&[
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 0.0, 2.0 * FLAT - APEX, 1.0],
+        ])
+        .unwrap();
+        let ball = make_sphere([0.0; 3], BALL).unwrap();
+        let above = make_box([-20.0, -20.0, 2.0 * FLAT - APEX], [40.0, 40.0, 20.0]).unwrap();
+        let cut = boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap();
+        let cut = boolean(cut, cone, BooleanOp::Subtract).unwrap().unwrap();
+        boolean(cut, leg, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// The height of the apex of [`dished_ball`]'s cone.
+    const APEX: f64 = 5.0;
+
+    /// The rings a round `r` of the dish's rim takes off [`dished_ball`], their heights, and
+    /// the heights at which they change form.
+    ///
+    /// In a plane through the axis the cone is the line `z = APEX + m q` (q the distance
+    /// from the axis, `m = (FLAT - APEX) / rho`, rho the rim's radius), the material below
+    /// it. The rolling ball's centre is `r` below that line, on `z = APEX - r n + m q` with
+    /// `n = sqrt(1 + m^2)`, and `BALL - r` from the origin: `(qb, zb)`, the larger root of
+    /// `(1 + m^2) q^2 + 2 m k q + k^2 - (BALL - r)^2 = 0` with `k = APEX - r n`. It touches
+    /// the sphere on the ray through its centre, at the height `z1 = zb BALL / (BALL - r)`,
+    /// and the cone at the foot of its centre on the line, at the height `z2 = zb + r / n`
+    /// (and `r m / n` nearer the axis). With `w = sqrt(r^2 - (z - zb)^2)` and
+    /// `s = sqrt(BALL^2 - z^2)`, the round takes: from z1 up, the ring from `qb + w` to the
+    /// sphere at `s`; from z2 up, also the ring from the cone, at `(z - APEX) / m`, to
+    /// `qb - w`; and above the rolling ball's top `zb + r`, up to the rim at FLAT, all from
+    /// the cone to the sphere.
+    fn dish_rings(r: f64) -> (impl Fn(f64) -> Rings, (f64, f64), [f64; 2]) {
+        let rho = (BALL * BALL - FLAT * FLAT).sqrt();
+        let m = (FLAT - APEX) / rho;
+        let n = (1.0 + m * m).sqrt();
+        let k = APEX - r * n;
+        let (qa, qh, qc) = (1.0 + m * m, m * k, k * k - (BALL - r).powi(2));
+        let qb = (-qh + (qh * qh - qa * qc).sqrt()) / qa;
+        let zb = m * qb + k;
+        let (z1, z2) = (zb * BALL / (BALL - r), zb + r / n);
+        assert!(z1 < z2 && z2 < zb + r && zb + r < FLAT);
+        let rings = move |z: f64| {
+            let s = (BALL * BALL - z * z).sqrt();
+            let cone = (z - APEX) / m;
+            if z >= zb + r {
+                return [(cone, s), (0.0, 0.0)];
+            }
+            let w = (r * r - (z - zb).powi(2)).max(0.0).sqrt();
+            let inner = if z > z2 { (cone, qb - w) } else { (0.0, 0.0) };
+            [(qb + w, s), inner]
+        };
+        (rings, (z1, FLAT), [z2, zb + r])
+    }
+
+    /// A cone beside the rim in place of the flat, the square leg on the ball below it: the
+    /// round rolls between the sphere and the cone, both straight lines or circles about
+    /// the ball's middle in every plane through the axis, so it reaches no further into the
+    /// ball than beside a flat. The leg is carried on into the ball and the round stops on
+    /// its walls, the contact line on the ball (at `z1`, below the leg's top at 6) under it.
+    #[test]
+    fn a_ball_dish_round_into_a_leg_on_the_ball_stops_on_its_walls() {
+        all_fixes();
+        let r = 2.0;
+        let (rings, heights, breaks) = dish_rings(r);
+        assert!(heights.0 < 6.0);
+        let whole = rim_taken(&rings, heights, &breaks, &|_, _| None);
+        let expect = rim_taken(&rings, heights, &[breaks[0], breaks[1], 6.0], &|_, z| {
+            (z < 6.0).then_some((-6.0, 6.0))
+        });
+        // the leg gives something back
+        assert!(rel(expect, whole) > 1e-4);
+        let got = ball_rim_round(&dished_ball(square_leg()), r);
+        assert!(rel(got, expect) < 1e-7, "took {got}, expected {expect}");
+        // a low leg, its top at 4 under the contact line, is not in the round's way
+        let low = make_box([10.0, -6.0, -8.0], [20.0, 12.0, 12.0]).unwrap();
+        let got = ball_rim_round(&dished_ball(low), r);
+        assert!(rel(got, whole) < 1e-7, "took {got}, the whole ring {whole}");
+    }
+
+    /// Both: the cone beside the rim and the twisted leg with rounded corners below it.
+    #[test]
+    fn a_ball_dish_round_into_a_twisted_lofted_leg_stops_on_its_walls() {
+        all_fixes();
+        let r = 2.0;
+        let (rings, heights, breaks) = dish_rings(r);
+        let whole = rim_taken(&rings, heights, &breaks, &|_, _| None);
+        let (leg, chord) = lofted_leg([6.0, 6.0], 2.0, 0.5);
+        let expect = rim_taken(&rings, heights, &breaks, &chord);
+        let b = dished_ball(leg);
+        let got = ball_rim_round(&b, r);
+        let within = fitted(&b, r, 48.0);
+        assert!(whole - expect > 20.0 * within, "{whole} {expect} {within}");
+        assert!(
+            (got - expect).abs() < within,
+            "took {got}, expected {expect} within {within}"
+        );
     }
 }
 

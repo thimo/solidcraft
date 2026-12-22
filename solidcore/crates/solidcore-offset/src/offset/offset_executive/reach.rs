@@ -3794,11 +3794,21 @@ fn line_with_quadric(line: Option<Trace>, q: &Implicit, tolerance: f64) -> Corne
     let Some(along) = along_line(q, &line) else {
         return CornerMeeting::Uncertified;
     };
-    let plan = plan_of(&line, &along, q, tolerance);
+    line_along_quadric(&line, &along, q, tolerance)
+}
+
+/// [`line_with_quadric`] for a line with the quadric's function `along` it ([`along_line`]).
+fn line_along_quadric(
+    line: &Trace,
+    along: &AlongLine,
+    q: &Implicit,
+    tolerance: f64,
+) -> CornerMeeting {
+    let plan = plan_of(line, along, q, tolerance);
     if plan == Plan::Apart {
         return CornerMeeting::Nowhere;
     }
-    let upper = planned(&plan, &line, &along)
+    let upper = planned(&plan, line, along)
         .and_then(|found| found.iter().map(|g| g.v.hi).reduce(f64::min))
         .filter(|upper| upper.is_finite());
     match upper {
@@ -4086,6 +4096,87 @@ fn line_meets_plane(
     }
 }
 
+/// Where the line of a kept straight edge ([`StraightEdge`]) meets the sphere `q`, from the
+/// vertex `p`: [`line_with_quadric`] on the line from the edge's first control point along
+/// its unit direction. `None` for any other quadric, whose meeting is not bounded here.
+///
+/// The edge's curve lies within `dev` of the line. A point `X` of it on the sphere, `e` from
+/// its foot `L` on the line (`|e| ≤ dev`), has `F(L) = |X − e − c|² − r² = −2 (X − c)·e + |e|²`
+/// (`F` the sphere's function, `|X − c| = r`), so `|F(L)| ≤ 2 r dev + dev²`. The feet of the
+/// curve's meetings are therefore roots of `A τ² + B τ + C′` for a `C′` within that of `C`:
+/// `C` is widened by it, and a meeting is at most `dev` farther from `p` than its foot.
+fn straight_edge_meets_sphere(
+    p: Vec3,
+    line: StraightEdge,
+    q: &Implicit,
+    tolerance: f64,
+) -> Option<CornerMeeting> {
+    let Implicit::Sphere { radius, .. } = *q else {
+        return None;
+    };
+    let (pv, a) = (Dv::constant(p), Dv::constant(line.a));
+    let d = Dv::constant(line.b).sub(a);
+    let dd = d.dot(d);
+    if !dd.excludes_zero() {
+        return Some(CornerMeeting::Uncertified);
+    }
+    let u = d.scale(Di::constant(1.0) / dd.sqrt());
+    let x0 = a.add(u.scale(pv.sub(a).dot(u)));
+    let off = x0.sub(pv);
+    let trace = Trace {
+        x0,
+        foot2: off.dot(off),
+        u,
+    };
+    let along = along_line(q, &trace)?;
+    let dev = Ivl::from(line.dev);
+    let slack = (Ivl::from(2.0) * Ivl::from(radius.abs()) * dev + dev * dev).hi;
+    let widened = AlongLine::new(
+        along.a,
+        along.b,
+        along.c
+            + Di {
+                v: Ivl::checked(-slack, slack),
+                d: Ivl::from(0.0),
+            },
+        along.r0,
+        along.rd,
+        along.cone,
+    );
+    Some(match line_along_quadric(&trace, &widened, q, tolerance) {
+        CornerMeeting::Within(reach) => {
+            let reach = round_up(reach + line.dev);
+            if reach.is_finite() {
+                CornerMeeting::Within(reach)
+            } else {
+                CornerMeeting::Uncertified
+            }
+        }
+        other => other,
+    })
+}
+
+/// Whether a plane and a quadric among `x` and `y` are not certified to cross at `p`: the
+/// plane's normal and the quadric's gradient there within `tangent_sine` of parallel, as
+/// faces tangent along their edge are. `false` for any other two classes.
+fn plane_touches_quadric(p: Vec3, x: &Exact, y: &Exact, tangent_sine: f64) -> bool {
+    let ((Exact::Plane(plane), Exact::Quadric(q)) | (Exact::Quadric(q), Exact::Plane(plane))) =
+        (x, y)
+    else {
+        return false;
+    };
+    let Some(g) = quadric::gradient(q, Dv::constant(p)) else {
+        return false;
+    };
+    let n = Dv::constant(plane.raw);
+    let cross = n.cross(g);
+    let sine = (tangent_sine * tangent_sine).max(EFF_ZERO);
+    let bound = Ivl::from(sine) * n.dot(n).v * g.dot(g).v;
+    // (a bound not a number decides nothing: not certified to cross)
+    let crosses = cross.dot(cross).v.lo > bound.hi;
+    !crosses
+}
+
 /// The corner of `three` surfaces at the vertex of `at`, faces `faces`, where two of them
 /// are kept (not `is_moved`) and share a straight edge there ([`straight_edges_between`])
 /// and the third's new surface is a plane: faces that keep their surfaces keep their edges,
@@ -4096,8 +4187,13 @@ fn line_meets_plane(
 /// nowhere near where every line runs past the plane. A pair whose third's new surface is
 /// a quadric is left to the surfaces' classes' own constructions (a [`corner`]'s arms
 /// below: [`parallel_quadrics`], [`quadric::Radical`] or [`quadric::meet`]), which decide
-/// the same three surfaces' meeting without a plane's closed form. `None` means no kept
-/// pair shares a straight edge with a plane third: a different construction decides the
+/// the same three surfaces' meeting without a plane's closed form; but where the pair is a
+/// plane and a quadric tangent along the edge ([`plane_touches_quadric`]: a wall and the
+/// round of its corner), which those constructions do not decide (the pair's gradients are
+/// parallel there, and no Newton-type certificate proves the meeting), and the third is a
+/// sphere: where the edge's line crosses it
+/// ([`straight_edge_meets_sphere`]). `None` means no kept pair shares a straight edge
+/// with such a third: a different construction decides the
 /// corner. `Some(Uncertified)` means such an edge exists but its meeting is not certified.
 ///
 /// # Errors
@@ -4116,7 +4212,7 @@ fn kept_straight_edge_corner(
     let [fa, fc, fd] = faces;
     let [a, c, d] = three;
     // each pair of the three, with the third
-    for ((fx, _), (fy, _), (_, z)) in [
+    for ((fx, x), (fy, y), (_, z)) in [
         ((fa, a), (fc, c), (fd, d)),
         ((fa, a), (fd, d), (fc, c)),
         ((fc, c), (fd, d), (fa, a)),
@@ -4132,15 +4228,23 @@ fn kept_straight_edge_corner(
         if lines.is_empty() {
             continue;
         }
-        // the third's new surface is not a plane: this closed form is the plane's; a
-        // quadric third is decided by the surfaces' classes' own constructions (`corner`),
-        // where this pair's straight edge does not take it
-        let Exact::Plane(plane) = *z else {
-            continue;
-        };
         for line in lines {
+            // the third's new surface a plane: this closed form; a quadric: the line's
+            // crossing of it where the pair is tangent along the line, and otherwise the
+            // surfaces' classes' own constructions (`corner`), where this pair's straight
+            // edge does not take it
+            let meeting = match z {
+                Exact::Plane(plane) => straight_edge_meets_plane(p, line, *plane, at.tangent_sine),
+                Exact::Quadric(q) if plane_touches_quadric(p, x, y, at.tangent_sine) => {
+                    match straight_edge_meets_sphere(p, line, q, at.tolerance) {
+                        Some(meeting) => meeting,
+                        None => continue,
+                    }
+                }
+                _ => continue,
+            };
             any = true;
-            match straight_edge_meets_plane(p, line, plane, at.tangent_sine) {
+            match meeting {
                 CornerMeeting::Within(r) => reach = Some(reach.map_or(r, |m| m.max(r))),
                 CornerMeeting::Nowhere => {}
                 CornerMeeting::Uncertified => return Ok(Some(CornerMeeting::Uncertified)),
@@ -5412,9 +5516,10 @@ struct Corner {
 /// The reach and the move at a vertex of the face ([`local_extension_reach`]): where a face
 /// there moves, every face there must be of a class (`class_of`), and the meetings of the
 /// face's surface with every two others (three planes; two planes and a quadric or a net; a
-/// plane, a quadric and a net; a plane and two nets; two quadrics and a net, nowhere for
-/// one or parallel quadrics; a plane and two quadrics, on a kept
-/// straight edge where present and its third's new surface a plane, nowhere for parallel
+/// plane, a quadric and a net; a plane and two nets; a quadric and two nets; two quadrics and
+/// a net, nowhere for one or parallel quadrics; a plane and two quadrics, on a kept
+/// straight edge where present and its third's new surface a plane or, the edge where a
+/// plane touches a quadric, a sphere, nowhere for parallel
 /// quadrics, on the radical plane of two
 /// cylinders on one axis direction or of a cone and a cylinder on one axis line, or the farther
 /// of the two of a sphere and a cylinder whose axis holds its centre
@@ -5676,6 +5781,25 @@ fn corner(
                         let mut nearest: Option<f64> = None;
                         for side in m.shared_rows(n, at.tolerance) {
                             if let Some(reach) = m.row_meets(side, x.point, x.raw, p)? {
+                                nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
+                            }
+                        }
+                        nearest
+                    };
+                    Some(meeting.ok_or_else(refuse)?)
+                }
+                // a quadric and two nets (a lofted leg's walls where they stand on a ball):
+                // as the plane and two nets above, the quadric in the plane's place
+                (&[], [q], [m, n]) => {
+                    let meeting = net::quadric_and_nets_meet(m, n, q, p)?;
+                    // two nets tangent along the row they share: the row crosses the quadric
+                    // at the corner
+                    let meeting = if let Some(reach) = meeting {
+                        Some(reach)
+                    } else {
+                        let mut nearest: Option<f64> = None;
+                        for side in m.shared_rows(n, at.tolerance) {
+                            if let Some(reach) = m.row_meets_quadric(side, q, p, at.tolerance)? {
                                 nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
                             }
                         }
@@ -7077,6 +7201,82 @@ mod tests {
             straight_edge_meets_plane(p, edge(10.0), grazing, 1e-3),
             CornerMeeting::Nowhere
         );
+    }
+
+    /// A kept straight edge along x through y = 6, z = 4 (where a wall y = 6 touches the round
+    /// of radius 2 about the line y = 4, z = 4), from the vertex on the sphere of radius 17.4
+    /// about the origin, x = √(17.4² − 52), and that sphere moved in to 13.4: the line crosses
+    /// it at x = √(13.4² − 52), so that far less from the vertex. A curve up to 1e-6 off its
+    /// line meets it no more than that plus the widening farther. A cone is not bounded so.
+    #[test]
+    fn a_kept_straight_edge_meets_a_moved_sphere_where_its_line_crosses_it() {
+        let sphere = Implicit::Sphere {
+            centre: Vec3::ZERO,
+            radius: 13.4,
+        };
+        let edge = |dev: f64| StraightEdge {
+            a: Vec3::new(30.0, 6.0, 4.0),
+            b: Vec3::new(10.0, 6.0, 4.0),
+            dev,
+        };
+        let from = (17.4_f64 * 17.4 - 52.0).sqrt();
+        let p = Vec3::new(from, 6.0, 4.0);
+        let want = from - (13.4_f64 * 13.4 - 52.0).sqrt();
+        let Some(CornerMeeting::Within(r)) =
+            straight_edge_meets_sphere(p, edge(0.0), &sphere, 1e-6)
+        else {
+            panic!("no meeting");
+        };
+        assert!(r >= want && r - want < 1e-12, "{r} {want}");
+        // off the line by `dev`: the foot moves by no more than `(2 r dev + dev²) / |F′|`,
+        // `|F′| = 2 √(13.4² − 52)` along the line at the crossing, and the meeting `dev` more
+        let dev = 1e-6;
+        let Some(CornerMeeting::Within(r)) =
+            straight_edge_meets_sphere(p, edge(dev), &sphere, 1e-6)
+        else {
+            panic!("no meeting");
+        };
+        let slack = (2.0 * 13.4 * dev + dev * dev) / (2.0 * (13.4_f64 * 13.4 - 52.0).sqrt());
+        assert!(
+            r >= want + dev && r - want < 1.01 * (slack + dev),
+            "{r} {want}"
+        );
+        let cone = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 13.4,
+            tan_angle: 0.5,
+        };
+        assert_eq!(straight_edge_meets_sphere(p, edge(0.0), &cone, 1e-6), None);
+    }
+
+    /// The wall y = 6 touches the cylinder of radius 2 about the line y = 4, z = 4 along
+    /// y = 6, z = 4, and the wall z = 5 crosses it (at y = 4 ± √3): at a point of each line.
+    /// Two planes, or two quadrics, are not such a pair.
+    #[test]
+    fn a_plane_touches_the_round_it_is_tangent_to_and_crosses_another() {
+        let plane = |o: Vec3, n: Vec3| {
+            Exact::Plane(Tangent {
+                point: o,
+                normal: n,
+                raw: n,
+            })
+        };
+        let round = Exact::Quadric(Implicit::Cone {
+            origin: Vec3::new(0.0, 4.0, 4.0),
+            axis: Vec3::X,
+            radius: 2.0,
+            tan_angle: 0.0,
+        });
+        let wall = plane(Vec3::new(0.0, 6.0, 0.0), Vec3::Y);
+        let p = Vec3::new(15.0, 6.0, 4.0);
+        assert!(plane_touches_quadric(p, &wall, &round, 1e-3));
+        assert!(plane_touches_quadric(p, &round, &wall, 1e-3));
+        let across = plane(Vec3::new(0.0, 0.0, 5.0), Vec3::Z);
+        let p = Vec3::new(15.0, 4.0 + 3.0_f64.sqrt(), 5.0);
+        assert!(!plane_touches_quadric(p, &across, &round, 1e-3));
+        assert!(!plane_touches_quadric(p, &across, &wall, 1e-3));
+        assert!(!plane_touches_quadric(p, &round, &round, 1e-3));
     }
 
     /// A 60 x 40 x 20 block whose top is imprinted along x = 30, the piece x < 30 raised

@@ -1,0 +1,1 @@
+blend: a round whose contact line on a sphere runs into a wall standing on it builds beside a cone or cylinder about a line through the sphere's middle as beside a flat face, and into a lofted wall (rounded corners, a twist), where it was refused

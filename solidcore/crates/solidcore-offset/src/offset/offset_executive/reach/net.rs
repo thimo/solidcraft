@@ -1508,10 +1508,66 @@ impl Net {
         normal: Vec3,
         p: Vec3,
     ) -> Result<Option<f64>> {
+        let (n, o) = (point(normal), point(origin));
+        let crossing = self.row_crosses(
+            side,
+            p,
+            &|x| Some(((x - origin).dot(normal), normal)),
+            &|x| Some((dot(n, sub(x, o)), n)),
+        )?;
+        Ok(crossing.map(|x| length_bound(sub(x, point(p)))))
+    }
+
+    /// [`Net::row_meets`] for the quadric `q` in the plane's place: Krawczyk's test on
+    /// `F(G) = 0` along the row (`F` the quadric's implicit function,
+    /// [`quadric_value_and_gradient`]), the crossing on the quadric's own nappe
+    /// ([`super::quadric::on_nappe`]). `None` too for a row that does not pass within
+    /// `tolerance` of `p`: two nets may share a row away from the vertex asked about.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn row_meets_quadric(
+        &self,
+        side: usize,
+        q: &Implicit,
+        p: Vec3,
+        tolerance: f64,
+    ) -> Result<Option<f64>> {
+        if !self.row_near(side, p)?.is_some_and(|d| d <= tolerance) {
+            return Ok(None);
+        }
+        let crossing = self.row_crosses(
+            side,
+            p,
+            &|x| quadric_value_and_gradient(q, point(x)).map(|(f, g)| (f.mid(), middle(g))),
+            &|x| quadric_value_and_gradient(q, x),
+        )?;
+        Ok(crossing
+            .filter(|&x| super::quadric::on_nappe(q, x))
+            .map(|x| length_bound(sub(x, point(p)))))
+    }
+
+    /// Where the boundary row of `side` (`BoxSide::ALL` order), continued along the
+    /// extension past the box, crosses the surface a function is zero on: the enclosed point,
+    /// on the surface as built near `p` ([`Net::jet_as_built`]), of a crossing proved by
+    /// Krawczyk's test on the function along the row (module docs), or `None`. `numbers` is
+    /// the function's value and gradient at a point, for Newton; `enclosed` the same over an
+    /// enclosed point.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    fn row_crosses(
+        &self,
+        side: usize,
+        p: Vec3,
+        value_at: &dyn Fn(Vec3) -> Option<(f64, Vec3)>,
+        enclosed: &dyn Fn(I3) -> Option<(Ivl, I3)>,
+    ) -> Result<Option<I3>> {
         let Some((fixed, along_u, (r0, r1))) = self.row(side) else {
             return Ok(None);
         };
-        let (n, o) = (point(normal), point(origin));
         let jet = |t: Ivl| -> Result<Option<Jet>> {
             if along_u {
                 self.jet_near(t, Ivl::from(fixed), p)
@@ -1528,19 +1584,19 @@ impl Net {
         };
         let at = |y: [f64; 1]| -> Result<Linearised<1>> {
             let [t] = y;
-            Ok(numbers(t)?.map(|(x, su, sv)| {
+            Ok(numbers(t)?.and_then(|(x, su, sv)| {
                 let d = if along_u { su } else { sv };
-                ([(x - origin).dot(normal)], [[normal.dot(d)]])
+                value_at(x).map(|(f, g)| ([f], [[g.dot(d)]]))
             }))
         };
-        // Newton's start: the row's point nearest the plane, on a grid along it (the point
-        // nearest the vertex can be where the row is tangent to the plane, a tangent edge's,
-        // where Newton's step is not defined)
+        // Newton's start: the row's point nearest the surface (by the function's value), on a
+        // grid along it (the point nearest the vertex can be where the row is tangent to the
+        // surface, a tangent edge's, where Newton's step is not defined)
         let mut start: Option<(f64, f64)> = None;
         for i in 0..=GUESS_GRID {
             let t = r0 + (r1 - r0) * f64::from(i) / f64::from(GUESS_GRID);
-            if let Some((x, _, _)) = numbers(t)? {
-                let d = (x - origin).dot(normal).abs();
+            if let Some((f, _)) = numbers(t)?.and_then(|(x, _, _)| value_at(x)) {
+                let d = f.abs();
                 if d.is_finite() && start.is_none_or(|(b, _)| d < b) {
                     start = Some((d, t));
                 }
@@ -1564,11 +1620,13 @@ impl Net {
         };
         let value = |y: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> {
             let [t] = y;
-            Ok(jet(t)?.map(|g| [dot(n, sub(g.p, o))]))
+            Ok(jet(t)?.and_then(|g| enclosed(g.p)).map(|(f, _)| [f]))
         };
         let jacobian = |y: [Ivl; 1]| -> Result<Option<[[Ivl; 1]; 1]>> {
             let [t] = y;
-            Ok(jet(t)?.map(|g| [[dot(n, if along_u { g.su } else { g.sv })]]))
+            Ok(jet(t)?.and_then(|g| {
+                enclosed(g.p).map(|(_, n)| [[dot(n, if along_u { g.su } else { g.sv })]])
+            }))
         };
         let Some([t]) = krawczyk(root, c, &value, &jacobian)? else {
             return Ok(None);
@@ -1578,7 +1636,7 @@ impl Net {
         } else {
             self.jet_as_built(Ivl::from(fixed), t, p)?
         };
-        Ok(built.map(|g| length_bound(sub(g.p, point(p)))))
+        Ok(built.map(|g| g.p))
     }
 }
 
@@ -2089,6 +2147,94 @@ pub(super) fn plane_and_nets_meet(
     }
     Ok(a.jet_as_built(ua, va, p)?
         .map(|jet| length_bound(sub(jet.p, point(p)))))
+}
+
+/// Where the quadric `q` and the nets `a` and `b` meet, near the vertex `p`: an upper bound
+/// on the distance from `p` of a meeting proved by Krawczyk's test on
+/// `A(ua, va) − B(ub, vb) = 0`, `F(A(ua, va)) = 0` (`F` the quadric's implicit function,
+/// [`quadric_value_and_gradient`]; module docs), on the quadric's own nappe
+/// ([`super::quadric::on_nappe`]) and on both surfaces as built, or `None`: [`plane_and_nets_meet`]
+/// with the quadric in the plane's place.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn quadric_and_nets_meet(
+    a: &Net,
+    b: &Net,
+    q: &Implicit,
+    p: Vec3,
+) -> Result<Option<f64>> {
+    let at = |y: [f64; 4]| -> Result<Linearised<4>> {
+        let [ua, va, ub, vb] = y;
+        let (Some((pa, au, av)), Some((pb, bu, bv))) = (a.at(ua, va)?, b.at(ub, vb)?) else {
+            return Ok(None);
+        };
+        let Some((f, g)) = quadric_value_and_gradient(q, point(pa)) else {
+            return Ok(None);
+        };
+        let g = middle(g);
+        let d = pa - pb;
+        Ok(Some((
+            [d.x, d.y, d.z, f.mid()],
+            [
+                [au.x, au.y, au.z, g.dot(au)],
+                [av.x, av.y, av.z, g.dot(av)],
+                [-bu.x, -bu.y, -bu.z, 0.0],
+                [-bv.x, -bv.y, -bv.z, 0.0],
+            ],
+        )))
+    };
+    let (Some(ga), Some(gb)) = (a.nearest_on_grid(p)?, b.nearest_on_grid(p)?) else {
+        return Ok(None);
+    };
+    let Some(root) = newton([ga.0, ga.1, gb.0, gb.1], &at, &inverse_of_columns4)? else {
+        return Ok(None);
+    };
+    let Some((_, j)) = at(root)? else {
+        return Ok(None);
+    };
+    let Some(c) = inverse_of_columns4(&j) else {
+        return Ok(None);
+    };
+    let value = |y: [Ivl; 4]| -> Result<Option<[Ivl; 4]>> {
+        let [ua, va, ub, vb] = y;
+        let (Some(ja), Some(jb)) = (a.jet_near(ua, va, p)?, b.jet_near(ub, vb, p)?) else {
+            return Ok(None);
+        };
+        let [dx, dy, dz] = sub(ja.p, jb.p);
+        Ok(quadric_value_and_gradient(q, ja.p).map(|(f, _)| [dx, dy, dz, f]))
+    };
+    let jacobian = |y: [Ivl; 4]| -> Result<Option<[[Ivl; 4]; 4]>> {
+        let [ua, va, ub, vb] = y;
+        let (Some(ja), Some(jb)) = (a.jet_near(ua, va, p)?, b.jet_near(ub, vb, p)?) else {
+            return Ok(None);
+        };
+        let zero = Ivl::from(0.0);
+        let col = |s: I3, on_quadric: Ivl| {
+            let [x, y, z] = s;
+            [x, y, z, on_quadric]
+        };
+        let minus = Ivl::from(-1.0);
+        Ok(quadric_value_and_gradient(q, ja.p).map(|(_, g)| {
+            [
+                col(ja.su, dot(g, ja.su)),
+                col(ja.sv, dot(g, ja.sv)),
+                col(scale(jb.su, minus), zero),
+                col(scale(jb.sv, minus), zero),
+            ]
+        }))
+    };
+    let Some([ua, va, ub, vb]) = krawczyk(root, c, &value, &jacobian)? else {
+        return Ok(None);
+    };
+    if b.jet_as_built(ub, vb, p)?.is_none() {
+        return Ok(None);
+    }
+    let Some(jet) = a.jet_as_built(ua, va, p)? else {
+        return Ok(None);
+    };
+    Ok(super::quadric::on_nappe(q, jet.p).then(|| length_bound(sub(jet.p, point(p)))))
 }
 
 /// Where the plane `(origin, normal)`, the quadric `q` and the net meet, near the vertex
@@ -3644,6 +3790,60 @@ mod tests {
             .unwrap();
         assert!(found >= want && found <= want + 1e-9, "{found} vs {want}");
     }
+    /// The quarter cylinder (radius 2 about z) and the plane x = 1 as a net meet on the line
+    /// x = 1, y = √3, and the sphere about the origin of radius √10.25 at its point z = 2.5
+    /// (1 + 3 + 6.25 = 10.25): 0.5 from the vertex (1, √3, 2). The bound holds that distance
+    /// within rounding, with the nets taken either way round.
+    #[test]
+    fn a_quadric_meets_two_nets_where_the_closed_form_says() {
+        let k = Kernel::default();
+        let (a, b) = (net(&k, &quarter_cylinder()), net(&k, &plane_net_at_x(1.0)));
+        let sphere = Implicit::Sphere {
+            centre: Vec3::ZERO,
+            radius: 10.25_f64.sqrt(),
+        };
+        let p = Vec3::new(1.0, 3.0_f64.sqrt(), 2.0);
+        for (m, n) in [(&a, &b), (&b, &a)] {
+            let found = quadric_and_nets_meet(m, n, &sphere, p).unwrap().unwrap();
+            assert!((0.5..=0.5 + 1e-9).contains(&found), "{found}");
+        }
+        // a sphere the nets' line passes by, 1.9 from it at the nearest, is met nowhere
+        let apart = Implicit::Sphere {
+            centre: Vec3::new(1.0, 3.0_f64.sqrt() + 2.0, 2.0),
+            radius: 0.1,
+        };
+        assert_eq!(quadric_and_nets_meet(&a, &b, &apart, p).unwrap(), None);
+    }
+
+    /// The quarter cylinder's row u = 1 is the line x = 0, y = 2 along z, from z = 0 to 3
+    /// (`BoxSide::UMax`, 1). The sphere about the origin of radius 2.5 crosses it at z = 1.5
+    /// (4 + 2.25 = 6.25), 0.5 from the vertex (0, 2, 1) on it; the sphere of radius √20
+    /// crosses the row continued past its end, at z = 4, 1 from the vertex (0, 2, 3) at that
+    /// end. A row that does not pass the vertex is not the corner's: none from (0.5, 2, 1).
+    #[test]
+    fn a_row_meets_a_quadric_where_the_closed_form_says() {
+        let k = Kernel::default();
+        let n = net(&k, &quarter_cylinder());
+        let sphere = |radius: f64| Implicit::Sphere {
+            centre: Vec3::ZERO,
+            radius,
+        };
+        let found = n
+            .row_meets_quadric(1, &sphere(2.5), Vec3::new(0.0, 2.0, 1.0), 1e-6)
+            .unwrap()
+            .unwrap();
+        assert!((0.5..=0.5 + 1e-9).contains(&found), "{found}");
+        let found = n
+            .row_meets_quadric(1, &sphere(20.0_f64.sqrt()), Vec3::new(0.0, 2.0, 3.0), 1e-6)
+            .unwrap()
+            .unwrap();
+        assert!((1.0..=1.0 + 1e-9).contains(&found), "{found}");
+        let off = n
+            .row_meets_quadric(1, &sphere(2.5), Vec3::new(0.5, 2.0, 1.0), 1e-6)
+            .unwrap();
+        assert_eq!(off, None);
+    }
+
     /// The shared cone evaluator preserves the previous projected expression's value
     /// and gradient enclosures exactly for cardinal unit axes, even at large heights.
     /// The expanded v.v-z² form loses that sharpness by subtracting large squares.
