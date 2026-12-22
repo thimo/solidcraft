@@ -30632,6 +30632,59 @@ mod round_into_wall {
         ball_rim_round_takes(&legged_ball(leg), 2.0, expect);
     }
 
+    /// How deep under the sphere a rim's round reaches (`contact_depth`), against the rolling
+    /// ball placed by hand in the plane across the round, the sphere of radius R about the
+    /// origin and the other face the line at the height s, material below it. The ball of
+    /// radius r lies under the line, its centre at the height `s - r` and `R - r` from the
+    /// origin, so `sqrt((R - r)^2 - (s - r)^2)` out; its contact with the line is straight above
+    /// the centre, at the height s, and its depth is R less its distance from the origin.
+    ///
+    /// - The flat of [`legged_ball`], R 17.4, s 7, r 2: the centre is `sqrt(15.4^2 - 5^2) =
+    ///   sqrt(212.16)` out, the contact `sqrt(212.16 + 49) = sqrt(261.16)` from the origin.
+    /// - A face through the middle (a cone of rays), s 0: the centre is `sqrt(15.4^2 - 2^2) =
+    ///   sqrt(233.16)` out, and so is the contact.
+    /// - R 10, r 2, s -6: the centre is at the height -8, 8 from the origin, so on the axis;
+    ///   the contact is 6 from the origin, 4 deep, the ball's whole width.
+    /// - R 10, r 2, s -7: the centre would be 9 under the middle and 8 from it; no ball fits.
+    #[test]
+    fn a_rim_round_reaches_as_deep_as_its_contact_with_the_other_face() {
+        use solidcore::blend::round_into_wall::contact_depth;
+        let near = |got: Option<f64>, want: f64| got.is_some_and(|d| (d - want).abs() < 1e-12);
+        assert!(near(
+            contact_depth(17.4, 2.0, 7.0),
+            17.4 - 261.16_f64.sqrt()
+        ));
+        assert!(near(
+            contact_depth(17.4, 2.0, 0.0),
+            17.4 - 233.16_f64.sqrt()
+        ));
+        assert!(near(contact_depth(10.0, 2.0, -6.0), 4.0));
+        assert_eq!(contact_depth(10.0, 2.0, -7.0), None);
+        assert_eq!(contact_depth(10.0, f64::NAN, 0.0), None);
+    }
+
+    /// Beside a leg 28 wide, its side walls the planes y = -14 and y = 14: each passes 14 from
+    /// the ball's middle, and the lines along its corners with the top and the bottom, at the
+    /// heights 6 and -6, pass `sqrt(14^2 + 6^2) = 15.23` from it. The round of 2 reaches
+    /// `17.4 - sqrt(261.16) = 1.24` under the sphere
+    /// ([`a_rim_round_reaches_as_deep_as_its_contact_with_the_other_face`]), so the walls are
+    /// carried on to a sphere of more than 15.23 (16.16 less the margin), which all four
+    /// reach. A sphere two rounds under the ball's, of 13.4, is one the side walls never meet:
+    /// carried that deep, the leg had nothing to end on and the round was refused.
+    ///
+    /// The leg holds `|y| < 14` below its top at 6, where the rings run from 14.57 or more to
+    /// 16.3, so [`ball_rim_taken`]'s closed form holds as beside the square leg.
+    #[test]
+    fn a_ball_flat_round_into_a_wide_leg_is_carried_no_deeper_than_the_round_reaches() {
+        all_fixes();
+        let leg = make_box([0.0, -14.0, -6.0], [30.0, 28.0, 12.0]).unwrap();
+        let expect = ball_rim_taken(2.0, |_| 14.0);
+        // the leg gives back more than the square one: the volume tells this round from both
+        assert!(rel(expect, ball_rim_taken(2.0, |_| 6.0)) > 1e-4);
+        assert!(rel(expect, ball_rim_taken(2.0, |_| 0.0)) > 1e-4);
+        ball_rim_round_takes(&legged_ball(leg), 2.0, expect);
+    }
+
     /// At 1.5 the contact line on the ball is at 5.5 x 17.4 / 15.9 = 6.02, clear of the leg: the
     /// round is the whole ring, built without the leg being carried on.
     #[test]
@@ -30960,7 +31013,17 @@ mod round_into_wall {
             rounded_section(LEG.0, half, c, 0.0),
             rounded_section(LEG.1, half, c, turn),
         ];
-        let leg = solidcore_ops::sweep::loft(&sections, 1, true).unwrap();
+        lofted_leg_through(&sections, half, c, turn)
+    }
+
+    /// [`lofted_leg`] through `sections` given, which are its two sections but for roundings.
+    fn lofted_leg_through(
+        sections: &[Vec<Curve>; 2],
+        half: [f64; 2],
+        c: f64,
+        turn: f64,
+    ) -> (Body, impl Fn(f64, f64) -> Option<(f64, f64)>) {
+        let leg = solidcore_ops::sweep::loft(sections, 1, true).unwrap();
         let area = 4.0 * half[0] * half[1] - (4.0 - PI) * c * c;
         let expect = area * (LEG.1 - LEG.0) * (2.0 + turn.cos()) / 3.0;
         assert!(
@@ -31055,6 +31118,68 @@ mod round_into_wall {
                 "{c}: took {got}, expected {expect} within {within}"
             );
         }
+    }
+
+    /// `section` ([`rounded_section`]) with the ends of each straight side one rounding off the
+    /// ends of the arcs they join: their y the next number up.
+    fn sides_a_rounding_off(section: Vec<Curve>) -> Vec<Curve> {
+        section
+            .into_iter()
+            .map(|curve| match curve {
+                Curve::Line { mut start, mut end } => {
+                    start[1] = start[1].next_up();
+                    end[1] = end[1].next_up();
+                    Curve::Line { start, end }
+                }
+                Curve::Nurbs {
+                    degree: 1,
+                    mut points,
+                    knots,
+                } => {
+                    for p in &mut points {
+                        p[1] = p[1].next_up();
+                    }
+                    Curve::Nurbs {
+                        degree: 1,
+                        points,
+                        knots,
+                    }
+                }
+                arc => arc,
+            })
+            .collect()
+    }
+
+    /// The twisted leg with corners rounded at 2, its sections as a sketch of lines and arcs
+    /// gives them: the ends of each straight side one rounding off the ends of the arcs
+    /// beside it ([`sides_a_rounding_off`]). The wall through an arc and the wall through
+    /// the side beside it then end in boundary rows that differ by that rounding, and are no
+    /// longer one row number for number. They touch along those rows all the same, and each
+    /// row crosses the ball's sphere moved inwards, the two crossings within a rounding of
+    /// each other: that is where the three meet. The round stops on the walls, and takes
+    /// what it takes beside the leg of [`lofted_leg`]: a rounding moves the leg's walls by
+    /// far less than the fit allows.
+    #[test]
+    fn a_ball_flat_round_into_a_twisted_lofted_leg_stops_on_walls_whose_rows_differ_by_a_rounding()
+    {
+        all_fixes();
+        let (rings, heights) = flat_rings(2.0);
+        let whole = ball_rim_taken(2.0, |_| 0.0);
+        let (half, c, turn) = ([6.0, 6.0], 2.0, 0.5);
+        let sections = [
+            sides_a_rounding_off(rounded_section(LEG.0, half, c, 0.0)),
+            sides_a_rounding_off(rounded_section(LEG.1, half, c, turn)),
+        ];
+        let (leg, chord) = lofted_leg_through(&sections, half, c, turn);
+        let expect = rim_taken(&rings, heights, &[], &chord);
+        let b = legged_ball(leg);
+        let got = ball_rim_round(&b, 2.0);
+        let within = fitted(&b, 2.0, 48.0);
+        assert!(whole - expect > 20.0 * within, "{whole} {expect} {within}");
+        assert!(
+            (got - expect).abs() < within,
+            "took {got}, expected {expect} within {within}"
+        );
     }
 
     /// The ball of [`legged_ball`] with a dish in place of the flat, joined with `leg`: a

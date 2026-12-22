@@ -970,24 +970,52 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
     Ok(columns)
 }
 
-/// How far a wall on a sphere is carried on into the ball, in round sizes. The rolling ball of
-/// radius `r` touches the sphere from inside, so its centre is `r` under it, and none of its
-/// points, its contact with the other face among them, lies more than `2 r` under the sphere.
-/// What the round takes off lies between the sphere, the other face up to that contact and the
-/// ball, and is nowhere deeper: the distance from the sphere's centre has no least value inside
-/// that region, the ball's arc stays under the same bound, and along the other face the depth
-/// grows from the edge to the contact.
+/// How far under a sphere of radius `radius` a round of `size` on its rim takes material off at
+/// most: the depth of the round's contact with the other face, which runs straight from the rim
+/// ([`straight_from`]) with the sphere's centre `O` `over` above it (measured against the face's
+/// outward normal at the rim: positive where `O` is on the material's side). `None` where no ball
+/// of that size touches both.
+///
+/// The rolling ball of radius `r` touches the sphere of radius `R` from inside, so its centre
+/// `c` is `R - r` from `O`. What the round takes off lies between the sphere, the other face up
+/// to the ball's contact with it and the ball, and is nowhere deeper than that contact: the
+/// distance from `O` has no least value inside that region; a point of the ball's arc at the
+/// angle `a` from the sphere's contact, seen from `c`, is
+/// `sqrt((R - r)^2 + r^2 + 2 r (R - r) cos a)` from `O`, which falls from the sphere's contact
+/// to the other one; and along the other face the depth grows from the edge to the contact.
 ///
 /// That last holds where the other face is a straight line in each plane across the round, the
-/// plane through the sphere's centre `O`, the ball's centre and its two contacts
-/// ([`straight_from`]): a flat face, which that plane cuts along its normal, or a cone or
-/// cylinder about an axis through `O`, which it cuts along a ruling. On the line, `d` from `O`
-/// at its foot, a point `t` along from the foot is `sqrt(d^2 + t^2)` from `O`. The edge is at
-/// `t = T(0)` and the contact at `t = T(r)`, with `T(r) = sqrt((R - r)^2 - h^2)`, `R` the
-/// sphere's radius and `h` the height of `O` over the line less the ball's (`d - r` or `d + r`,
-/// by the side `O` is on): `T` falls as `r` grows and stays positive, so the contact lies
-/// between the foot and the edge.
-pub const SPHERE_DEPTH: f64 = 2.0;
+/// plane through `O`, the ball's centre and its two contacts: a flat face, which that plane cuts
+/// along its normal, or a cone or cylinder about an axis through `O`, which it cuts along a
+/// ruling. On the line, `d` from `O` at its foot, a point `t` along from the foot is
+/// `sqrt(d^2 + t^2)` from `O`. The edge is at `t = T(0)` and the contact at `t = T(r)`, with
+/// `T(r) = sqrt((R - r)^2 - h^2)` and `h` the height of `c` over the line: `T` falls as `r`
+/// grows, so the contact lies between the foot and the edge.
+///
+/// With `s = over` the ball's centre is `s - r` above the line (`r` inside the face), so
+/// `h = |s - r|`, `d = |s|`, and the contact is `sqrt(s^2 + (R - r)^2 - (s - r)^2) =
+/// sqrt(R^2 - 2 r (R - s))` from `O`: its depth under the sphere is
+/// `R - sqrt(R^2 - 2 r (R - s))`, never more than `2 r` (a ball that fits has `s >= 2 r - R`).
+/// The same `s` holds along the whole rim: a flat face's plane is `s` from `O` everywhere, and
+/// the normals of a cone about an axis through `O` all make one angle with that axis.
+#[must_use]
+pub fn contact_depth(radius: f64, size: f64, over: f64) -> Option<f64> {
+    // the ball fits where its centre, `R - r` from `O`, can be `|s - r|` above the line (a NaN
+    // fails); then `T^2 >= 0`, and the contact is no further from `O` than the sphere
+    if !(size > 0.0 && radius - size >= (over - size).abs()) {
+        return None;
+    }
+    let contact = (radius * radius - 2.0 * size * (radius - over))
+        .max(0.0)
+        .sqrt();
+    Some((radius - contact).max(0.0))
+}
+
+/// How far below the round's deepest point ([`contact_depth`]) a wall on a sphere is carried on
+/// into the ball, in round sizes: the bottom of what is carried lies clear under what the round
+/// takes off, and no deeper than that needs. A wall that leans may leave the ball's inside
+/// again further down, where it has nothing to be carried onto.
+pub const SPHERE_MARGIN: f64 = 0.25;
 
 /// How far past the wall's foot the box of a [`SphereWall`] reaches, in round sizes: its sides
 /// lie on no wall near the sphere. The box is sized from points sampled on the feet and is a
@@ -1015,7 +1043,8 @@ pub struct SphereWall {
     /// The box's height along [`Self::up`]: past the sphere's top within the loop.
     pub height: f64,
     /// The move of the wall's faces on the sphere along their outward normals, which point into
-    /// the ball: [`SPHERE_DEPTH`] sizes.
+    /// the ball: the round's deepest point under the sphere ([`contact_depth`]) and
+    /// [`SPHERE_MARGIN`] sizes more.
     pub depth: f64,
     /// How near a point is to an edge to lie on it, as [`WallColumn::tolerance`].
     pub tolerance: f64,
@@ -1036,7 +1065,7 @@ fn ball_of(k: &Kernel, b: &mut Brep, f: FaceId, e: EdgeId) -> Result<Option<(Poi
 }
 
 /// Whether face `g` runs straight from an edge it shares with the sphere about `center`, in
-/// each plane across a round of that edge ([`SPHERE_DEPTH`]): a flat face, or a face exactly on
+/// each plane across a round of that edge ([`contact_depth`]): a flat face, or a face exactly on
 /// a cone or a cylinder whose axis passes `center` within `tolerance`.
 fn straight_from(
     k: &Kernel,
@@ -1057,6 +1086,23 @@ fn straight_from(
     Ok((center - origin).cross(axis).length() <= tolerance)
 }
 
+/// How far the sphere's centre `center` is above face `g` at the middle of its edge `q` on the
+/// sphere, measured against `g`'s outward normal there (`over` of [`contact_depth`]); `None` for
+/// a face with no outer side.
+fn over_face(
+    k: &Kernel,
+    b: &mut Brep,
+    g: FaceId,
+    q: EdgeId,
+    center: Point3,
+) -> Result<Option<f64>> {
+    let Some(outer) = crate::topology::face::p2::outer_faceuse(b, g)? else {
+        return Ok(None);
+    };
+    let out = face_normal_at_edge(k, b, q, g, outer)?.normal.value;
+    Ok(Some((edge_point(k, b, q, 0.5)? - center).dot(out)))
+}
+
 /// How near a point of `b` is to an edge to lie on it, for a round of `size`, as
 /// [`WallColumn::tolerance`].
 fn sphere_tolerance(k: &Kernel, b: &Brep, size: f64) -> f64 {
@@ -1065,9 +1111,12 @@ fn sphere_tolerance(k: &Kernel, b: &Brep, size: f64) -> f64 {
 
 /// Each closed loop of wall feet on a sphere that a round of `size` on the convex edges `picked`
 /// can run into (within [`REACH`] sizes of a picked edge of that sphere). Only what
-/// [`SPHERE_DEPTH`] holds for: the material inside the sphere, a sphere of more than that radius,
-/// and on the other side of each picked edge of it a face that runs straight from the edge
-/// ([`straight_from`]). The loop lies on less than a half of the sphere, so the sphere within it
+/// [`contact_depth`] holds for: the material inside the sphere, on the other side of each picked
+/// edge of it a face that runs straight from the edge ([`straight_from`]) and that a ball of
+/// `size` fits against, and a sphere of more than the radius the wall is carried on by
+/// ([`SphereWall::depth`]). The centre's height over the other face is taken `tolerance` lower
+/// than it is at the edge's middle (so the contact deeper), as a cone's axis passes the centre
+/// only within that. The loop lies on less than a half of the sphere, so the sphere within it
 /// projects within its outline. Empty where there is none.
 ///
 /// # Errors
@@ -1082,7 +1131,6 @@ pub fn plan_on_spheres(
     if picked.is_empty() || !(size.is_finite() && size > 0.0) {
         return Err(invalid("no edges, or a size not finite and positive"));
     }
-    let depth = SPHERE_DEPTH * size;
     let mut out = Vec::new();
     let mut seen: Vec<FaceId> = Vec::new();
     for &e in picked {
@@ -1094,25 +1142,30 @@ pub fn plan_on_spheres(
             let Some((center, radius)) = ball_of(k, b, f, e)? else {
                 continue;
             };
-            if radius <= depth {
-                continue;
-            }
-            // the picked edges of this sphere, each with a face straight from it on its other side
+            // the picked edges of this sphere, each with a face straight from it on its other
+            // side, and the deepest of their rounds' contacts with those faces
             let tolerance = sphere_tolerance(k, b, size);
             let mut rims = Vec::new();
-            let mut straight = true;
+            let mut deepest = Some(0.0_f64);
             for &q in picked {
                 let faces = edge::faces(b, q, None)?;
                 if faces.contains(&f) {
                     rims.push(q);
                     let mut others = faces.into_iter().filter(|g| *g != f);
-                    straight &= match (others.next(), others.next()) {
-                        (Some(g), None) => straight_from(k, b, g, center, tolerance)?,
-                        _ => false,
+                    let contact = match (others.next(), others.next()) {
+                        (Some(g), None) if straight_from(k, b, g, center, tolerance)? => {
+                            over_face(k, b, g, q, center)?
+                                .and_then(|over| contact_depth(radius, size, over - tolerance))
+                        }
+                        _ => None,
                     };
+                    deepest = deepest.zip(contact).map(|(d, c)| d.max(c));
                 }
             }
-            if !straight {
+            let Some(depth) = deepest.map(|d| d + SPHERE_MARGIN * size) else {
+                continue;
+            };
+            if radius <= depth {
                 continue;
             }
             let mut feet = Vec::new();
@@ -1126,7 +1179,8 @@ pub fn plan_on_spheres(
             }
             for chain in loops(b, &feet)?.unwrap_or_default() {
                 let feet: Vec<EdgeId> = chain.into_iter().map(|(g, _)| g).collect();
-                if let Some(wall) = sphere_wall(k, b, f, (center, radius), feet, &rims, size)? {
+                let ball = (center, radius);
+                if let Some(wall) = sphere_wall(k, b, f, ball, feet, &rims, (size, depth))? {
                     out.push(wall);
                 }
             }
@@ -1135,8 +1189,9 @@ pub fn plan_on_spheres(
     Ok(out)
 }
 
-/// The [`SphereWall`] of the loop `feet` of face `f`, on the sphere of centre and radius `ball`;
-/// `None` where it is past the reach of the picked edges `rims` or on no half of the sphere.
+/// The [`SphereWall`] of the loop `feet` of face `f`, on the sphere of centre and radius `ball`,
+/// for a `round` of a size that carries the wall on by a depth ([`SphereWall::depth`]); `None`
+/// where it is past the reach of the picked edges `rims` or on no half of the sphere.
 fn sphere_wall(
     k: &Kernel,
     b: &mut Brep,
@@ -1144,9 +1199,10 @@ fn sphere_wall(
     ball: (Point3, f64),
     feet: Vec<EdgeId>,
     rims: &[EdgeId],
-    size: f64,
+    round: (f64, f64),
 ) -> Result<Option<SphereWall>> {
     let (center, radius) = ball;
+    let (size, depth) = round;
     let mut near = f64::INFINITY;
     // the longest step between samples, added to the box's margin ([`SPHERE_BOX`]: no bound)
     let mut step = 0.0_f64;
@@ -1199,7 +1255,7 @@ fn sphere_wall(
         up,
         height: radius + grow - (low - grow),
         // the wall's solid lies outside the ball: its normals on the sphere point to the centre
-        depth: SPHERE_DEPTH * size,
+        depth,
         tolerance: sphere_tolerance(k, b, size),
     }))
 }

@@ -5773,18 +5773,14 @@ fn corner(
                 }
                 (&[x], [], [m, n]) => {
                     let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
-                    // two nets tangent along the row they share: the row crosses the plane
-                    // at the corner
+                    // two nets tangent along the boundary rows they touch in: the rows cross
+                    // the plane at the corner
                     let meeting = if let Some(reach) = meeting {
                         Some(reach)
                     } else {
-                        let mut nearest: Option<f64> = None;
-                        for side in m.shared_rows(n, at.tolerance) {
-                            if let Some(reach) = m.row_meets(side, x.point, x.raw, p)? {
-                                nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
-                            }
-                        }
-                        nearest
+                        net::touching_rows_meet(m, n, p, at.tolerance, &|net: &net::Net, side| {
+                            net.row_crosses_plane(side, x.point, x.raw, p)
+                        })?
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }
@@ -5792,18 +5788,14 @@ fn corner(
                 // as the plane and two nets above, the quadric in the plane's place
                 (&[], [q], [m, n]) => {
                     let meeting = net::quadric_and_nets_meet(m, n, q, p)?;
-                    // two nets tangent along the row they share: the row crosses the quadric
-                    // at the corner
+                    // two nets tangent along the boundary rows they touch in: the rows cross
+                    // the quadric at the corner
                     let meeting = if let Some(reach) = meeting {
                         Some(reach)
                     } else {
-                        let mut nearest: Option<f64> = None;
-                        for side in m.shared_rows(n, at.tolerance) {
-                            if let Some(reach) = m.row_meets_quadric(side, q, p, at.tolerance)? {
-                                nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
-                            }
-                        }
-                        nearest
+                        net::touching_rows_meet(m, n, p, at.tolerance, &|net: &net::Net, side| {
+                            net.row_crosses_quadric(side, q, p, at.tolerance)
+                        })?
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }

@@ -85,6 +85,12 @@ use crate::surface::surface::{Surface, SurfaceKind};
 /// every meeting is proved by its Krawczyk box).
 const GUESS_GRID: u32 = 8;
 
+/// How many times a damped Newton step is halved ([`damped_newton`]), and how far a
+/// parameter of its root must lie from the full steps' end, against its size, for a box to
+/// be tried about it too (starts only, as the grid).
+const NEWTON_HALVINGS: u32 = 12;
+const NEWTON_MOVED: f64 = 1e-9;
+
 /// An enclosed point or vector.
 pub(super) type I3 = [Ivl; 3];
 
@@ -1362,7 +1368,7 @@ impl Net {
     ) -> Result<Vec<usize>> {
         let mut out = Vec::new();
         for side in self.rows_on(plane, tolerance) {
-            if self.row_near(side, p)?.is_some_and(|d| d <= tolerance) {
+            if self.row_passes(side, p, tolerance)? {
                 out.push(side);
             }
         }
@@ -1508,17 +1514,32 @@ impl Net {
         normal: Vec3,
         p: Vec3,
     ) -> Result<Option<f64>> {
+        let crossing = self.row_crosses_plane(side, origin, normal, p)?;
+        Ok(crossing.map(|x| length_bound(sub(x, point(p)))))
+    }
+
+    /// The crossing [`Net::row_meets`] bounds, as its enclosed point.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn row_crosses_plane(
+        &self,
+        side: usize,
+        origin: Vec3,
+        normal: Vec3,
+        p: Vec3,
+    ) -> Result<Option<I3>> {
         let (n, o) = (point(normal), point(origin));
-        let crossing = self.row_crosses(
+        self.row_crosses(
             side,
             p,
             &|x| Some(((x - origin).dot(normal), normal)),
             &|x| Some((dot(n, sub(x, o)), n)),
-        )?;
-        Ok(crossing.map(|x| length_bound(sub(x, point(p)))))
+        )
     }
 
-    /// [`Net::row_meets`] for the quadric `q` in the plane's place: Krawczyk's test on
+    /// [`Net::row_crosses_plane`] for the quadric `q` in the plane's place: Krawczyk's test on
     /// `F(G) = 0` along the row (`F` the quadric's implicit function,
     /// [`quadric_value_and_gradient`]), the crossing on the quadric's own nappe
     /// ([`super::quadric::on_nappe`]). `None` too for a row that does not pass within
@@ -1527,14 +1548,14 @@ impl Net {
     /// # Errors
     ///
     /// A cancel.
-    pub(super) fn row_meets_quadric(
+    pub(super) fn row_crosses_quadric(
         &self,
         side: usize,
         q: &Implicit,
         p: Vec3,
         tolerance: f64,
-    ) -> Result<Option<f64>> {
-        if !self.row_near(side, p)?.is_some_and(|d| d <= tolerance) {
+    ) -> Result<Option<I3>> {
+        if !self.row_passes(side, p, tolerance)? {
             return Ok(None);
         }
         let crossing = self.row_crosses(
@@ -1543,9 +1564,17 @@ impl Net {
             &|x| quadric_value_and_gradient(q, point(x)).map(|(f, g)| (f.mid(), middle(g))),
             &|x| quadric_value_and_gradient(q, x),
         )?;
-        Ok(crossing
-            .filter(|&x| super::quadric::on_nappe(q, x))
-            .map(|x| length_bound(sub(x, point(p)))))
+        Ok(crossing.filter(|&x| super::quadric::on_nappe(q, x)))
+    }
+
+    /// Whether the row of `side` is proved to pass within `tolerance` of `p`
+    /// ([`Net::row_near`]).
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    fn row_passes(&self, side: usize, p: Vec3, tolerance: f64) -> Result<bool> {
+        Ok(self.row_near(side, p)?.is_some_and(|d| d <= tolerance))
     }
 
     /// Where the boundary row of `side` (`BoxSide::ALL` order), continued along the
@@ -2428,7 +2457,11 @@ pub(super) struct Moving {
 /// Newton starts from the parameters of the edge point `p(t_m)` on the net ([`Net::foot`],
 /// `guess` carrying them from one piece to the next): the meeting nearest the edge, where a
 /// start from anywhere else may reach a meeting a turn away on a thread's flank. It only
-/// steers Newton, and what is proved is decided by the box alone.
+/// steers Newton, and what is proved is decided by the box alone. Where no box is proved
+/// about the end of Newton's full steps, one is tried about the end of damped steps from the
+/// same start ([`damped_newton`]): a wall met at a low angle has its meeting far from the
+/// edge point's parameters, across a turn of the wall, where full steps overshoot or stop
+/// short.
 ///
 /// # Errors
 ///
@@ -2487,82 +2520,141 @@ fn section_quadric_transverse_meets(
     let Some(root) = newton(start, &at, &inverse_of_columns2)? else {
         return Ok(None);
     };
-    let Some((x, _, _)) = net.at(root[0], root[1])? else {
-        return Ok(None);
-    };
-    let Some((_, j)) = at(root)? else {
-        return Ok(None);
-    };
-    let Some(c) = inverse_of_columns2(&j) else {
-        return Ok(None);
-    };
-    // the root's rate along the edge, `s = −C ∂F/∂t` (a choice of centre only: any `s`
-    // keeps the proof valid)
-    let f_t = (x - mp).dot(middle(mid.t_rate)) - mt.dot(middle(mid.p_rate));
-    let [[c00, _], [c10, _]] = c;
-    let rate = [-c00 * f_t, -c10 * f_t];
-    if !rate.iter().all(|r| r.is_finite()) {
-        return Ok(None);
-    }
-    let [ru, rv] = rate.map(Ivl::from);
-    let [u0, v0] = root.map(Ivl::from);
-    let (bu, bv) = (u0 + ru * h, v0 + rv * h);
-    // `F` at `t_m` from the root's own point, and its rate over the piece
-    let (Some(at_root), Some(over_b)) = (net.jet_near(u0, v0, mp)?, net.jet_near(bu, bv, mp)?)
-    else {
-        return Ok(None);
-    };
-    let (Some((q_root, _)), Some((_, g_b))) = (
-        quadric_value_and_gradient(q, at_root.p),
-        quadric_value_and_gradient(q, over_b.p),
-    ) else {
-        return Ok(None);
-    };
-    let moves = add(scale(over_b.su, ru), scale(over_b.sv, rv));
-    let f_mid = [dot(mid.t, sub(at_root.p, mid.p)), q_root];
-    let f_rate = [
-        dot(over.t_rate, sub(over_b.p, over.p)) + dot(over.t, sub(moves, over.p_rate)),
-        dot(g_b, moves),
-    ];
-    let [f0, f1] = f_mid;
-    let [d0, d1] = f_rate;
-    let at_zero = [f0 + d0 * h, f1 + d1 * h];
-    let value = |_: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> { Ok(Some(at_zero)) };
-    let jacobian = |y: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
-        let [du, dv] = y;
-        let Some(jet) = net.jet_near(bu + du, bv + dv, mp)? else {
+    let proved = |root: [f64; 2]| -> Result<Option<(f64, f64)>> {
+        let Some((x, _, _)) = net.at(root[0], root[1])? else {
             return Ok(None);
         };
-        Ok(quadric_value_and_gradient(q, jet.p).map(|(_, g)| {
-            [
-                [dot(over.t, jet.su), dot(g, jet.su)],
-                [dot(over.t, jet.sv), dot(g, jet.sv)],
-            ]
-        }))
+        let Some((_, j)) = at(root)? else {
+            return Ok(None);
+        };
+        let Some(c) = inverse_of_columns2(&j) else {
+            return Ok(None);
+        };
+        // the root's rate along the edge, `s = −C ∂F/∂t` (a choice of centre only: any `s`
+        // keeps the proof valid)
+        let f_t = (x - mp).dot(middle(mid.t_rate)) - mt.dot(middle(mid.p_rate));
+        let [[c00, _], [c10, _]] = c;
+        let rate = [-c00 * f_t, -c10 * f_t];
+        if !rate.iter().all(|r| r.is_finite()) {
+            return Ok(None);
+        }
+        let [ru, rv] = rate.map(Ivl::from);
+        let [u0, v0] = root.map(Ivl::from);
+        let (bu, bv) = (u0 + ru * h, v0 + rv * h);
+        // `F` at `t_m` from the root's own point, and its rate over the piece
+        let (Some(at_root), Some(over_b)) = (net.jet_near(u0, v0, mp)?, net.jet_near(bu, bv, mp)?)
+        else {
+            return Ok(None);
+        };
+        let (Some((q_root, _)), Some((_, g_b))) = (
+            quadric_value_and_gradient(q, at_root.p),
+            quadric_value_and_gradient(q, over_b.p),
+        ) else {
+            return Ok(None);
+        };
+        let moves = add(scale(over_b.su, ru), scale(over_b.sv, rv));
+        let f_mid = [dot(mid.t, sub(at_root.p, mid.p)), q_root];
+        let f_rate = [
+            dot(over.t_rate, sub(over_b.p, over.p)) + dot(over.t, sub(moves, over.p_rate)),
+            dot(g_b, moves),
+        ];
+        let [f0, f1] = f_mid;
+        let [d0, d1] = f_rate;
+        let at_zero = [f0 + d0 * h, f1 + d1 * h];
+        let value = |_: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> { Ok(Some(at_zero)) };
+        let jacobian = |y: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
+            let [du, dv] = y;
+            let Some(jet) = net.jet_near(bu + du, bv + dv, mp)? else {
+                return Ok(None);
+            };
+            Ok(quadric_value_and_gradient(q, jet.p).map(|(_, g)| {
+                [
+                    [dot(over.t, jet.su), dot(g, jet.su)],
+                    [dot(over.t, jet.sv), dot(g, jet.sv)],
+                ]
+            }))
+        };
+        let Some([du, dv]) = krawczyk([0.0; 2], c, &value, &jacobian)? else {
+            return Ok(None);
+        };
+        let (fu, fv) = (bu + du, bv + dv);
+        let Some(met) = net.jet_as_built(fu, fv, mp)? else {
+            return Ok(None);
+        };
+        if !super::quadric::on_nappe(q, met.p) {
+            return Ok(None);
+        }
+        // the partials over the hull of the root and the proved box
+        let Some(hull) = net.jet_near(fu.hull(u0), fv.hull(v0), mp)? else {
+            return Ok(None);
+        };
+        let along = sub(add(scale(hull.su, ru), scale(hull.sv, rv)), over.p_rate);
+        let off = add(
+            add(sub(at_root.p, mid.p), scale(along, h)),
+            add(scale(hull.su, du), scale(hull.sv, dv)),
+        );
+        let upper = length_bound(off);
+        let least = sub(at_root.p, mid.p).map(Ivl::mig);
+        let lower = sqrt(least.iter().map(|x| x * x).sum::<f64>());
+        Ok(upper.is_finite().then_some((upper, lower)))
     };
-    let Some([du, dv]) = krawczyk([0.0; 2], c, &value, &jacobian)? else {
+    if let Some(found) = proved(root)? {
+        return Ok(Some(found));
+    }
+    // Newton's full steps stop at one no shorter than the one before, which far from a root
+    // is no sign that they have settled, and across a wall that turns they overshoot from
+    // side to side: where no box is proved about their end, the damped steps are tried
+    let Some(again) = damped_newton(start, &at)? else {
         return Ok(None);
     };
-    let (fu, fv) = (bu + du, bv + dv);
-    let Some(met) = net.jet_as_built(fu, fv, mp)? else {
-        return Ok(None);
-    };
-    if !super::quadric::on_nappe(q, met.p) {
+    let moved = |(a, b): (&f64, &f64)| (a - b).abs() > NEWTON_MOVED * (1.0 + b.abs());
+    if !again.iter().zip(&root).any(moved) {
         return Ok(None);
     }
-    // the partials over the hull of the root and the proved box
-    let Some(hull) = net.jet_near(fu.hull(u0), fv.hull(v0), mp)? else {
-        return Ok(None);
-    };
-    let along = sub(add(scale(hull.su, ru), scale(hull.sv, rv)), over.p_rate);
-    let off = add(
-        add(sub(at_root.p, mid.p), scale(along, h)),
-        add(scale(hull.su, du), scale(hull.sv, dv)),
-    );
-    let upper = length_bound(off);
-    let least = sub(at_root.p, mid.p).map(Ivl::mig);
-    let lower = sqrt(least.iter().map(|x| x * x).sum::<f64>());
-    Ok(upper.is_finite().then_some((upper, lower)))
+    proved(again)
+}
+
+/// Newton's root of `F` from `start` (`at` gives `F` and its columns there) by damped steps:
+/// each step is halved, at most [`NEWTON_HALVINGS`] times, until the full step from where it
+/// leads (by the same inverse) is shorter than the one taken, the natural test that it
+/// brought `F` nearer a root [Deuflhard 1974]; where no part of a step does, the steps have
+/// settled. A start for Krawczyk's box, as [`newton`]: it proves nothing.
+fn damped_newton(
+    start: [f64; 2],
+    at: &dyn Fn([f64; 2]) -> Result<Linearised<2>>,
+) -> Result<Option<[f64; 2]>> {
+    let mut y = start;
+    for _ in 0..NEWTON_STEPS {
+        let Some((f, j)) = at(y)? else {
+            return Ok(None);
+        };
+        let Some(c) = inverse_of_columns2(&j) else {
+            return Ok(None);
+        };
+        let step_for = |f: [f64; 2]| c.map(|[a, b]| a * f[0] + b * f[1]);
+        let length = |s: [f64; 2]| s[0].abs().max(s[1].abs());
+        let step = step_for(f);
+        if !length(step).is_finite() {
+            return Ok(None);
+        }
+        let mut part = 1.0_f64;
+        let mut next = None;
+        for _ in 0..NEWTON_HALVINGS {
+            let to = [y[0] - part * step[0], y[1] - part * step[1]];
+            if let Some((g, _)) = at(to)? {
+                if length(step_for(g)) < length(step) {
+                    next = Some(to);
+                    break;
+                }
+            }
+            part *= 0.5;
+        }
+        let Some(to) = next else {
+            return Ok(Some(y));
+        };
+        y = to;
+    }
+    Ok(Some(y))
 }
 
 /// Meeting of `net` and `q` along a boundary iso of `net` that is certified to lie on `q`
@@ -2829,24 +2921,98 @@ impl Net {
             return Vec::new();
         }
         (0..4)
-            .filter(|&a| {
-                let Some((da, ka, pa)) = self.row_polygon(a) else {
-                    return false;
-                };
-                (0..4).any(|b| {
-                    let Some((db, kb, pb)) = other.row_polygon(b) else {
-                        return false;
-                    };
-                    da == db
-                        && ka.len() == kb.len()
-                        && pa.len() == pb.len()
-                        && [false, true].into_iter().any(|reversed| {
-                            same_row((ka, pa.as_slice()), (kb, pb.as_slice()), reversed)
-                        })
-                })
-            })
+            .filter(|&a| (0..4).any(|b| self.shares_row(a, other, b)))
             .collect()
     }
+
+    /// Whether the stored boundary row of `side` and that of `other_side` of `other` are one
+    /// curve, number for number ([`same_row`], either way round).
+    fn shares_row(&self, side: usize, other: &Self, other_side: usize) -> bool {
+        let (Some((da, ka, pa)), Some((db, kb, pb))) =
+            (self.row_polygon(side), other.row_polygon(other_side))
+        else {
+            return false;
+        };
+        da == db
+            && ka.len() == kb.len()
+            && pa.len() == pb.len()
+            && [false, true]
+                .into_iter()
+                .any(|reversed| same_row((ka, pa.as_slice()), (kb, pb.as_slice()), reversed))
+    }
+}
+
+/// Where the nets `a` and `b` meet a third surface on boundary rows they touch along, near
+/// the vertex `p`: an upper bound on the distance from `p` of the nearest such meeting, or
+/// `None`. `crossing` is the enclosed point where a net's boundary row crosses the third
+/// surface ([`Net::row_crosses_plane`], [`Net::row_crosses_quadric`]).
+///
+/// Two walls tangent along their common edge (a loft's wall through a rounded corner and the
+/// side beside it) each end there in a boundary row, and the system of a transverse meeting
+/// is singular along it ([`plane_and_nets_meet`]). The three surfaces then meet where that
+/// row crosses the third. Each row of `a` is taken with each row of `b`, in one of two ways:
+///
+/// - The rows are one curve number for number ([`Net::shared_rows`]). The row lies on both
+///   nets, continued too, so where `a`'s row crosses the third surface the three meet.
+/// - The rows differ, as those of two walls each skinned through its own section curves do
+///   by a rounding of their ends, and each is proved to pass within `tolerance` of `p`
+///   ([`Net::row_passes`]). Each row's own crossing is proved and enclosed, and no point
+///   of the one enclosure is more than `tolerance` from any point of the other. The crossing
+///   on `a` is then a point of `a` and of the third surface within the B-rep's tolerance of a
+///   point of `b` and of the third surface: the mate and the intersection identify points
+///   that near ([`Net::tolerance`]), so it is the three's vertex. The bound is the farther of
+///   the two enclosures from `p`.
+///
+/// The second way compares the rows where they cross the third surface, on their
+/// continuations where the crossing is there, and not on their control points: rows within
+/// the tolerance of each other over their knots may part by more further on
+/// ([`same_row`]), and then no crossing is taken.
+///
+/// # Errors
+///
+/// Those of `crossing`; a cancel.
+pub(super) fn touching_rows_meet(
+    a: &Net,
+    b: &Net,
+    p: Vec3,
+    tolerance: f64,
+    crossing: &dyn Fn(&Net, usize) -> Result<Option<I3>>,
+) -> Result<Option<f64>> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Ok(None);
+    }
+    let from = |x: I3| length_bound(sub(x, point(p)));
+    let shared = a.shared_rows(b, tolerance);
+    let mut nearest: Option<f64> = None;
+    let mut take = |reach: f64| nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
+    for side in 0..4 {
+        if shared.contains(&side) {
+            if let Some(x) = crossing(a, side)? {
+                take(from(x));
+            }
+            continue;
+        }
+        if !a.row_passes(side, p, tolerance)? {
+            continue;
+        }
+        let Some(on_a) = crossing(a, side)? else {
+            continue;
+        };
+        for other in 0..4 {
+            if !b.row_passes(other, p, tolerance)? {
+                continue;
+            }
+            let Some(on_b) = crossing(b, other)? else {
+                continue;
+            };
+            let (apart, from_a, from_b) = (length_bound(sub(on_a, on_b)), from(on_a), from(on_b));
+            // (a bound not a number decides nothing)
+            if apart <= tolerance && from_a.is_finite() && from_b.is_finite() {
+                take(from_a.max(from_b));
+            }
+        }
+    }
+    Ok(nearest)
 }
 
 /// Whether the rows `(knots, homogeneous points)` are identically one curve, the
@@ -3237,6 +3403,30 @@ mod tests {
         );
         let piece = net_pair_piece(edge, edge, Ivl::from(0.0), &a, &b, &Cell::new(None)).unwrap();
         assert!(matches!(piece, PieceBound::Value { crosses: true, .. }));
+    }
+
+    /// `F(u, v) = (atan u, v − ½)` has the one root (0, ½), and its columns are
+    /// `(1 / (1 + u²), 0)` and `(0, 1)`. From u = 2 Newton's full step is
+    /// `atan 2 × 5 = 5.54` long, to −3.54, and the next, `atan 3.54 × 13.5 = 17.5`, is
+    /// longer: the full steps stop there, off the root. Half the step from 2 leads to −0.768,
+    /// where the step by the same inverse is `atan 0.768 × 5 = 3.27`, shorter than 5.54: the
+    /// damped steps go on from there, within Newton's reach (`|u| < 1.39`), to the root.
+    #[test]
+    fn damped_newton_steps_reach_a_root_the_full_steps_overshoot() {
+        let at = |[u, v]: [f64; 2]| -> Result<Linearised<2>> {
+            Ok(Some((
+                [u.atan(), v - 0.5],
+                [[1.0 / (1.0 + u * u), 0.0], [0.0, 1.0]],
+            )))
+        };
+        let start = [2.0, 0.25];
+        let full = newton(start, &at, &inverse_of_columns2).unwrap().unwrap();
+        assert!(full[0] < -3.5, "{full:?}");
+        let damped = damped_newton(start, &at).unwrap().unwrap();
+        assert!(
+            damped[0].abs() < 1e-12 && (damped[1] - 0.5).abs() < 1e-12,
+            "{damped:?}"
+        );
     }
 
     /// A bilinear net over three rows in u and two in v whose middle row is at height
@@ -3821,27 +4011,142 @@ mod tests {
     /// crosses the row continued past its end, at z = 4, 1 from the vertex (0, 2, 3) at that
     /// end. A row that does not pass the vertex is not the corner's: none from (0.5, 2, 1).
     #[test]
-    fn a_row_meets_a_quadric_where_the_closed_form_says() {
+    fn a_row_crosses_a_quadric_where_the_closed_form_says() {
         let k = Kernel::default();
         let n = net(&k, &quarter_cylinder());
         let sphere = |radius: f64| Implicit::Sphere {
             centre: Vec3::ZERO,
             radius,
         };
+        let on = |[x, y, z]: I3, want: [f64; 3]| {
+            holds(x, want[0]) && holds(y, want[1]) && holds(z, want[2])
+        };
         let found = n
-            .row_meets_quadric(1, &sphere(2.5), Vec3::new(0.0, 2.0, 1.0), 1e-6)
+            .row_crosses_quadric(1, &sphere(2.5), Vec3::new(0.0, 2.0, 1.0), 1e-6)
             .unwrap()
             .unwrap();
-        assert!((0.5..=0.5 + 1e-9).contains(&found), "{found}");
+        assert!(on(found, [0.0, 2.0, 1.5]), "{found:?}");
         let found = n
-            .row_meets_quadric(1, &sphere(20.0_f64.sqrt()), Vec3::new(0.0, 2.0, 3.0), 1e-6)
+            .row_crosses_quadric(1, &sphere(20.0_f64.sqrt()), Vec3::new(0.0, 2.0, 3.0), 1e-6)
             .unwrap()
             .unwrap();
-        assert!((1.0..=1.0 + 1e-9).contains(&found), "{found}");
+        assert!(on(found, [0.0, 2.0, 4.0]), "{found:?}");
         let off = n
-            .row_meets_quadric(1, &sphere(2.5), Vec3::new(0.5, 2.0, 1.0), 1e-6)
+            .row_crosses_quadric(1, &sphere(2.5), Vec3::new(0.5, 2.0, 1.0), 1e-6)
             .unwrap();
-        assert_eq!(off, None);
+        assert!(off.is_none(), "{off:?}");
+    }
+
+    /// A flat wall beside the quarter cylinder's row u = 1 (the line x = 0, y = 2 along z,
+    /// from z = 0 to 3), as a bilinear net from that line to x = −5: its own row there runs
+    /// from (0, 2, 0) to (0, `top`, 3).
+    fn wall_beside_the_quarter_cylinder(top: f64) -> Surface {
+        let row = |x: f64| vec![CPoint::new(x, 2.0, 0.0, NOW), CPoint::new(x, top, 3.0, NOW)];
+        let patch = Patch::new(
+            vec![row(0.0), row(-5.0)],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// Where the wall's row `y = 2 + l z` (`l = (top − 2) / 3`, x = 0) crosses the sphere of
+    /// radius `r` about the origin: `(1 + l²) z² + 4 l z + 4 − r² = 0`, its root above 0.
+    fn wall_row_on_sphere(top: f64, r: f64) -> Vec3 {
+        let l = (top - 2.0) / 3.0;
+        let (a, h, c) = (1.0 + l * l, 2.0 * l, 4.0 - r * r);
+        let z = (-h + (h * h - a * c).sqrt()) / a;
+        Vec3::new(0.0, 2.0 + l * z, z)
+    }
+
+    /// The quarter cylinder and a flat wall touch along the cylinder's row x = 0, y = 2, and
+    /// meet a sphere about the origin where that row crosses it, at
+    /// `z = sqrt(r² − 4)`.
+    ///
+    /// With the wall's row the same line number for number, or with its end one rounding
+    /// off (`top` the next number above 2, the rows no longer one, [`Net::shared_rows`]), the
+    /// sphere of radius 2.5 is met at z = 1.5, 0.5 from the vertex (0, 2, 1): the wall's own
+    /// crossing ([`wall_row_on_sphere`]) is nearer the vertex by less than that rounding.
+    ///
+    /// With the wall's row within the tolerance 1e-6 of the cylinder's over its knots but
+    /// leaning away, `top` 0.75e-6 above 2, the rows part by more further on. From the vertex
+    /// (0, 2, 2), which both pass within the tolerance (the wall's 0.5e-6 from it): the sphere
+    /// of radius √14.5625 crosses the cylinder's row continued at z = 3.25 and the wall's
+    /// 0.954e-6 from there, within the tolerance, so the three meet 1.25 from the vertex (the
+    /// wall's crossing is nearer); the sphere of radius √40 crosses them at z = 6 and 1.58e-6
+    /// from there, more than the tolerance, and no meeting is taken. A vertex neither row
+    /// passes has none either.
+    #[test]
+    fn two_nets_touching_along_their_rows_meet_a_quadric_where_the_rows_cross_it() {
+        let k = Kernel::default();
+        let cylinder = net(&k, &quarter_cylinder());
+        let sphere = |radius: f64| Implicit::Sphere {
+            centre: Vec3::ZERO,
+            radius,
+        };
+        let tolerance = 1e-6;
+        let meet = |a: &Net, b: &Net, q: &Implicit, p: Vec3| {
+            touching_rows_meet(a, b, p, tolerance, &|net: &Net, side| {
+                net.row_crosses_quadric(side, q, p, tolerance)
+            })
+            .unwrap()
+        };
+        let p = Vec3::new(0.0, 2.0, 1.0);
+        for top in [2.0, 2.0_f64.next_up()] {
+            let wall = net(&k, &wall_beside_the_quarter_cylinder(top));
+            assert_eq!(
+                cylinder.shared_rows(&wall, tolerance).is_empty(),
+                top > 2.0,
+                "{top}"
+            );
+            for (a, b) in [(&cylinder, &wall), (&wall, &cylinder)] {
+                let found = meet(a, b, &sphere(2.5), p).unwrap();
+                assert!((0.5..=0.5 + 1e-9).contains(&found), "{top}: {found}");
+                // a vertex off both rows
+                assert_eq!(
+                    meet(a, b, &sphere(2.5), Vec3::new(0.5, 2.0, 1.0)),
+                    None,
+                    "{top}"
+                );
+            }
+        }
+        let top = 2.0 + 0.75e-6;
+        let wall = net(&k, &wall_beside_the_quarter_cylinder(top));
+        let p = Vec3::new(0.0, 2.0, 2.0);
+        let (near, far) = (14.5625_f64.sqrt(), 40.0_f64.sqrt());
+        let apart = |r: f64, z: f64| (wall_row_on_sphere(top, r) - Vec3::new(0.0, 2.0, z)).length();
+        assert!((apart(near, 3.25) - 0.954e-6).abs() < 1e-9);
+        assert!((apart(far, 6.0) - 1.58e-6).abs() < 1e-8);
+        for (a, b) in [(&cylinder, &wall), (&wall, &cylinder)] {
+            let found = meet(a, b, &sphere(near), p).unwrap();
+            assert!((1.25..=1.25 + 1e-9).contains(&found), "{found}");
+            assert_eq!(meet(a, b, &sphere(far), p), None);
+        }
+    }
+
+    /// The same two nets and a plane in the sphere's place: z = 1.5 is met 0.5 from the
+    /// vertex (0, 2, 1) on the rows, whether the wall's row is the cylinder's number for
+    /// number or one rounding off it at its end.
+    #[test]
+    fn two_nets_touching_along_their_rows_meet_a_plane_where_the_rows_cross_it() {
+        let k = Kernel::default();
+        let cylinder = net(&k, &quarter_cylinder());
+        let p = Vec3::new(0.0, 2.0, 1.0);
+        let origin = Vec3::new(0.0, 0.0, 1.5);
+        for top in [2.0, 2.0_f64.next_up()] {
+            let wall = net(&k, &wall_beside_the_quarter_cylinder(top));
+            for (a, b) in [(&cylinder, &wall), (&wall, &cylinder)] {
+                let found = touching_rows_meet(a, b, p, 1e-6, &|net: &Net, side| {
+                    net.row_crosses_plane(side, origin, Vec3::Z, p)
+                })
+                .unwrap()
+                .unwrap();
+                assert!((0.5..=0.5 + 1e-9).contains(&found), "{top}: {found}");
+            }
+        }
     }
 
     /// The shared cone evaluator preserves the previous projected expression's value
