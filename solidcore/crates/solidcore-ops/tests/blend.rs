@@ -30685,6 +30685,31 @@ mod round_into_wall {
         ball_rim_round_takes(&legged_ball(leg), 2.0, expect);
     }
 
+    /// Beside a leg 6 wide that runs from one below the flat down to z = -16.5, under the ball:
+    /// its bottom wall, the plane z = -16.5, passes 16.5 from the ball's middle. The round of 2
+    /// reaches 1.24 under the sphere and the walls are carried on to a sphere of 15.66, which the
+    /// bottom wall never meets: the whole leg has nothing to end on there, and the round was
+    /// refused. The round touches the sphere at the height `5 x 17.4 / 15.4 = 5.65` and takes
+    /// nothing off below the cone of rays through that circle. The leg's walls run along x, so
+    /// the plan parts the leg by a plane z = h, h from 3.695 to 4.6 (ops'
+    /// `a_wall_on_a_sphere_is_planned_with_a_plane_behind_the_foot_the_round_reaches`), and the
+    /// part above it is carried on alone: its walls are the leg's top and sides, which reach
+    /// the sphere of 15.66, and the plane, which passes at most 4.6 from the middle.
+    ///
+    /// The leg holds `|y| < 3` below its top at 6, for x > 0, where the rings run from 14.57
+    /// to 16.3 from the axis: [`ball_rim_taken`]'s closed form with the half width 3. The
+    /// leg's faces the plane cut in two come back as one: no face more than the round's.
+    #[test]
+    fn a_ball_flat_round_into_a_leg_that_runs_on_under_the_ball_stops_on_its_walls() {
+        all_fixes();
+        let leg = make_box([0.0, -3.0, -16.5], [30.0, 6.0, 22.5]).unwrap();
+        let expect = ball_rim_taken(2.0, |_| 3.0);
+        // the leg gives something back, and less than the square one
+        assert!(rel(expect, ball_rim_taken(2.0, |_| 0.0)) > 1e-4);
+        assert!(rel(expect, ball_rim_taken(2.0, |_| 6.0)) > 1e-4);
+        ball_rim_round_takes(&legged_ball(leg), 2.0, expect);
+    }
+
     /// Beside a leg, with the flat narrowed by a round pocket of radius 15 about the axis, 0.5
     /// deep: the flat is a ring from 15 to the rim at 15.93, and the round of 2 would touch it
     /// `sqrt(15.4^2 - 5^2) = 14.57` from the axis, over the pocket. The round keeps its section

@@ -15,10 +15,16 @@
 //!
 //! A wall standing on a sphere is planned apart ([`plan_on_spheres`]) and has no column: its
 //! solid (the part within a box round its foot, less the ball) is cut from the part, and carried
-//! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
+//! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]). Where
+//! the whole solid is not carried on, a wall of it never reaching that deep under the sphere,
+//! the part of it with the foot the round reaches is taken in its place, cut off along the
+//! plan's plane ([`SphereWall::near`]); the rest of the wall stays on the part through the
+//! blend, which is refused if it runs into it, and the result has no face on that plane, or
+//! the round reached past it under the sphere and nothing is built.
 
 use solidcore::blend::round_into_wall::{
-    on_feet, plan, plan_on_spheres, sphere_faces, SphereWall, WallColumn, WallPiece,
+    on_feet, on_near_cut_face, plan, plan_on_spheres, sphere_faces, SphereWall, WallColumn,
+    WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
@@ -259,10 +265,14 @@ fn rectangle([c0, c1, c2, c3]: [Vec3; 4]) -> Vec<Curve> {
 }
 
 /// The solid of the wall `wall` standing on a sphere of `snapshot`, outside the ball, and the
-/// same solid carried on into the ball. `None` where that solid is not the wall's alone (another
-/// piece of the part, or an outline on the sphere off the wall's feet), or the offset that
-/// carries it on is refused, as one whose walls have no certified extension is.
-fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body, Body)>> {
+/// same solid carried on into the ball; and whether they are only a part of the wall's solid.
+/// Where the whole solid is not carried on (a wall of it that leans, far from the rim, may
+/// never reach that deep under the sphere) and the plan gives a plane that parts off the foot
+/// the round reaches ([`SphereWall::near`]), the part of the solid on that side of the plane and
+/// that part carried on. `None` where the solid is not the wall's alone (another piece of the
+/// part, or an outline on the sphere off the wall's feet), or the offset that carries it on is
+/// refused, as one whose walls have no certified extension is.
+fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body, Body, bool)>> {
     let boxed = swept(&rectangle(wall.box_corners), wall.up, wall.height)?;
     let Some(near) = crate::boolean::boolean(snapshot.copy()?, boxed, BooleanOp::Intersect)? else {
         return Ok(None);
@@ -271,11 +281,44 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
     let Some(stump) = crate::boolean::boolean(near, ball, BooleanOp::Subtract)? else {
         return Ok(None);
     };
-    if stump.solid_count()? != 1 {
+    match carried_on(snapshot, wall, &stump, false)? {
+        Carried::On(carried) => return Ok(Some((stump, *carried, false))),
+        Carried::NotAlone => return Ok(None),
+        Carried::Refused => {}
+    }
+    let Some(cut) = wall.near else {
         return Ok(None);
+    };
+    let half = swept(&rectangle(cut.corners), cut.normal, cut.reach)?;
+    let Some(part) = crate::boolean::boolean(stump, half, BooleanOp::Intersect)? else {
+        return Ok(None);
+    };
+    Ok(match carried_on(snapshot, wall, &part, true)? {
+        Carried::On(carried) => Some((part, *carried, true)),
+        Carried::NotAlone | Carried::Refused => None,
+    })
+}
+
+/// What [`carried_on`] makes of a wall's solid.
+enum Carried {
+    /// The solid carried on into the ball.
+    On(Box<Body>),
+    /// The solid is not the wall's alone.
+    NotAlone,
+    /// The offset that carries it on is refused.
+    Refused,
+}
+
+/// `stump`, the solid of `wall` outside the ball or (`cut`) its part on the near side of
+/// [`SphereWall::near`]'s plane, carried on into the ball: its faces on the sphere moved inwards
+/// by [`SphereWall::depth`]. [`Carried::NotAlone`] where it is more than one solid or its outline
+/// on the sphere leaves the wall's feet (`snapshot`'s) and the plane.
+fn carried_on(snapshot: &Body, wall: &SphereWall, stump: &Body, cut: bool) -> Result<Carried> {
+    if stump.solid_count()? != 1 {
+        return Ok(Carried::NotAlone);
     }
     let (_, order) = stump.to_record()?;
-    let (faces, outline) = with_body("blend_into_walls", &stump, |k, b| {
+    let (faces, outline) = with_body("blend_into_walls", stump, |k, b| {
         let (on, outline) = sphere_faces(k, b, wall)?;
         let at: Vec<usize> = order
             .faces
@@ -287,20 +330,25 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
         Ok(Ok::<_, Error>((at, outline)))
     })??;
     if faces.is_empty() || outline.is_empty() {
-        return Ok(None);
+        return Ok(Carried::NotAlone);
     }
+    // the outline off the cut
+    let outline: Vec<_> = outline
+        .into_iter()
+        .filter(|p| !(cut && wall.on_near_cut(*p)))
+        .collect();
     let alone = with_body("blend_into_walls", snapshot, |k, b| {
         Ok(Ok::<_, Error>(on_feet(k, b, wall, &outline)?))
     })??;
-    if !alone {
-        return Ok(None);
+    if outline.is_empty() || !alone {
+        return Ok(Carried::NotAlone);
     }
     let carried = stump.copy()?;
     let (_, order) = carried.to_record()?;
     match crate::offset::offset_faces(&carried, &order, &faces, wall.depth) {
-        Ok(()) => Ok(Some((stump, carried))),
+        Ok(()) => Ok(Carried::On(Box::new(carried))),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Err(_) => Ok(None),
+        Err(_) => Ok(Carried::Refused),
     }
 }
 
@@ -450,11 +498,16 @@ fn build(
         }
     }
     // a wall on a sphere: its solid outside the ball cut away, so the sphere runs on across its
-    // foot, and what the part has within that solid carried on into the ball
+    // foot, and what the part has within that solid carried on into the ball; `parted`, the
+    // walls only a part of whose solid is cut away and carried on
+    let mut parted: Vec<&SphereWall> = Vec::new();
     for wall in spheres {
-        let Some((stump, carried)) = carried_into_ball(snapshot, wall)? else {
+        let Some((stump, carried, part)) = carried_into_ball(snapshot, wall)? else {
             return Ok(None);
         };
+        if part {
+            parted.push(wall);
+        }
         let Some(kept) = crate::boolean::boolean(snapshot.copy()?, carried, BooleanOp::Intersect)?
         else {
             return Ok(None);
@@ -541,6 +594,14 @@ fn build(
         out = joined;
     }
     let made = with_body("blend_into_walls", &out, |k, b| {
+        // a part carried on alone holds all the round takes off within the wall carried on
+        // where the plane that parted it bounds nothing of the result: a round that reached
+        // past the plane, under the sphere, leaves the part's cut face bare there
+        for wall in &parted {
+            if on_near_cut_face(k, b, wall)? {
+                return Ok(Ok(None));
+            }
+        }
         if let Err(e) = done(k, b, expect, options.contract)? {
             return Ok(Err(e));
         }
@@ -668,7 +729,13 @@ mod tests {
     /// ball of radius 17.4 about the origin cut flat at z = 7, with a leg on it, and the rim is
     /// in two edges, through (-rho, 0, 7) and (rho, rho, 7) / sqrt 2, `rho^2 = 17.4^2 - 7^2`.
     fn carried_depths(b: &Body) -> Vec<f64> {
-        with_body("carried_depths", b, |k, brep| {
+        sphere_walls(b).iter().map(|w| w.depth).collect()
+    }
+
+    /// The plan of the walls on the ball of `b` for a round of 2 of the flat's rim, `b` as for
+    /// [`carried_depths`].
+    fn sphere_walls(b: &Body) -> Vec<SphereWall> {
+        with_body("sphere_walls", b, |k, brep| {
             let rho = (17.4_f64 * 17.4 - 49.0).sqrt();
             let d = rho * std::f64::consts::FRAC_1_SQRT_2;
             let mut picked = Vec::new();
@@ -681,9 +748,7 @@ mod tests {
                 }
             }
             let walls = plan_on_spheres(k, brep, &picked, 2.0)?;
-            Ok(Ok::<_, Error>(Some(
-                walls.iter().map(|w| w.depth).collect::<Vec<_>>(),
-            )))
+            Ok(Ok::<_, Error>(Some(walls)))
         })
         .unwrap()
         .unwrap()
@@ -803,6 +868,108 @@ mod tests {
                 (depths[0] - expect).abs() < 1e-5,
                 "case {i}: {depths:?}, expected {expect}"
             );
+        }
+    }
+
+    /// The plane the plan gives to part a leg on a ball lengthwise, behind the foot the round
+    /// reaches.
+    ///
+    /// The ball of radius 17.4 is cut flat at z = 7 and the round is of 2. The rolling ball's
+    /// centre is at the height 5, 15.4 from the middle, so the line from the middle through
+    /// its contact with the sphere is `acos(5 / 15.4) = 71.05` degrees from the z axis. Half a
+    /// round further along the sphere is `1 / 17.4` radians: the foot's points within 74.35
+    /// degrees of the axis, above `17.4 cos 74.35 = 4.695`, are those the round reaches. A leg
+    /// along x has walls whose normals are along y and z, so the walls run along x; the rim is
+    /// towards +z, and the plane is z = h with its normal up, half a round (1) under the
+    /// lowest sampled point of the foot above 4.695. The foot's sides are sampled in 16 steps
+    /// each, less than 0.9 apart in height, so h is from 3.695 to 4.6.
+    ///
+    /// - A leg 12 square, from z = -6 to 6: the plane, as above.
+    /// - A leg from z = 4.5 to 6: no point of its foot is under such a plane, none.
+    /// - The square leg, the flat hollowed by a sphere of 16.5 so that the round may run over
+    ///   its inner edge (the test above): where the round goes is not known, none.
+    ///
+    /// Beside a cone of rays from the middle through the rim, in the flat's place, the ball's
+    /// centre is 2 off the cone and 15.4 from the middle, so the contact with the sphere is
+    /// `asin(2 / 15.4) = 7.46` degrees from the cone, on the leg's side,
+    /// `acos(7 / 17.4) + 7.46 = 73.74` degrees from the axis: the foot is reached above
+    /// `17.4 cos(73.74 + 3.29) = 3.905`, and h is from 2.905 to 3.81.
+    #[test]
+    fn a_wall_on_a_sphere_is_planned_with_a_plane_behind_the_foot_the_round_reaches() {
+        session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+        let flat = |hollow: Option<f64>, leg: Body| {
+            let ball = crate::make_sphere([0.0; 3], 17.4).unwrap();
+            let above = crate::make_box([-20.0, -20.0, 7.0], [40.0, 40.0, 20.0]).unwrap();
+            let mut b = crate::boolean::boolean(ball, above, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            if let Some(radius) = hollow {
+                let tool = crate::make_sphere([0.0; 3], radius).unwrap();
+                b = crate::boolean::boolean(b, tool, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            crate::boolean::boolean(b, leg, BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let square = || crate::make_box([10.0, -6.0, -6.0], [20.0, 12.0, 12.0]).unwrap();
+        let low = crate::make_box([10.0, -6.0, 4.5], [20.0, 12.0, 1.5]).unwrap();
+        let rho = (17.4_f64 * 17.4 - 49.0).sqrt();
+        let dish = {
+            let cone = crate::make_cone([0.0; 3], 2.0 * rho, 0.0, 14.0).unwrap();
+            cone.transform(&[
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 14.0, 1.0],
+            ])
+            .unwrap();
+            let ball = crate::make_sphere([0.0; 3], 17.4).unwrap();
+            let above = crate::make_box([-20.0, -20.0, 14.0], [40.0, 40.0, 20.0]).unwrap();
+            let b = crate::boolean::boolean(ball, above, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let b = crate::boolean::boolean(b, cone, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let leg = crate::make_box([14.5, -6.0, -6.0], [16.0, 12.0, 12.0]).unwrap();
+            crate::boolean::boolean(b, leg, BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let past = 1.0 / 17.4;
+        let beside_flat = 17.4 * ((5.0_f64 / 15.4).acos() + past).cos() - 1.0;
+        let beside_dish =
+            17.4 * ((7.0_f64 / 17.4).acos() + (2.0_f64 / 15.4).asin() + past).cos() - 1.0;
+        assert!((beside_flat - 3.695).abs() < 1e-3 && (beside_dish - 2.905).abs() < 1e-3);
+        let cases = [
+            (flat(None, square()), Some(beside_flat)),
+            (flat(None, low), None),
+            (flat(Some(16.5), square()), None),
+            (dish, Some(beside_dish)),
+        ];
+        for (i, (b, expect)) in cases.into_iter().enumerate() {
+            let walls = sphere_walls(&b);
+            assert_eq!(walls.len(), 1, "case {i}");
+            match (walls[0].near, expect) {
+                (None, None) => {}
+                (Some(cut), Some(least)) => {
+                    assert!(
+                        (cut.normal - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9,
+                        "case {i}: {:?}",
+                        cut.normal
+                    );
+                    // the rectangle lies in the plane z = h
+                    for at in cut.corners {
+                        assert!(
+                            at.z >= least - 1e-9 && at.z <= least + 0.9,
+                            "case {i}: {at:?}, expected from {least}"
+                        );
+                    }
+                }
+                (got, _) => panic!("case {i}: {got:?}, expected {expect:?}"),
+            }
         }
     }
 

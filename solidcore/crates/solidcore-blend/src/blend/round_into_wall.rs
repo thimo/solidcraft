@@ -38,6 +38,11 @@
 //! The application takes the part within the box less the ball as the wall's solid, moves that
 //! solid's faces on the sphere inwards (an offset, which extends the walls), and goes on as
 //! above. [`sphere_faces`] and [`on_feet`] tell it that the solid it has is the wall's alone.
+//! A wall that leans may, far from the rim, never reach that deep under the sphere, and its
+//! solid is then not carried on whole. The round takes material off only near the rim, so the
+//! plan also gives a plane along the walls behind the foot the round reaches
+//! ([`SphereWall::near`]): the application carries on the part of the solid on the rim's side
+//! of it alone, and sees in its result that the round ended there ([`on_near_cut_face`]).
 //!
 //! | Rust          | What                                                                 |
 //! |---------------|----------------------------------------------------------------------|
@@ -48,13 +53,15 @@
 //! | [`SphereWall`] | the box round the loop and how far the wall is carried on           |
 //! | [`sphere_faces`] | the faces of the wall's solid on the sphere, and their outline    |
 //! | [`on_feet`]   | whether points of that outline lie on the loop                       |
+//! | [`NearCut`]   | the plane that parts off the foot the round reaches, as a half space |
+//! | [`on_near_cut_face`] | whether a face of the result lies on a wall's parting plane   |
 
 use crate::blend::fill_past_rim::{exact_implicit_of, exact_ruling, Ruling, SQUARE};
 use crate::blend::fillet_overflow::outward_plane;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface::p1::BSplineSurface;
 use crate::query::api_queries::{brep_bounding_box, edge_closest_point, face_normal_at_edge};
 use crate::surface::implicit::Implicit;
@@ -329,7 +336,7 @@ fn piece(
             let angle = |n: Vec3, p: Point3| {
                 let side = n.cross(reference);
                 let v = p - center;
-                let a = crate::math::det::atan2(v.dot(side), v.dot(reference));
+                let a = det::atan2(v.dot(side), v.dot(reference));
                 if a < 0.0 {
                     a + std::f64::consts::TAU
                 } else {
@@ -1031,6 +1038,27 @@ pub const SPHERE_MARGIN: f64 = 0.25;
 /// so and the wall is not carried on.
 const SPHERE_BOX: f64 = 2.0;
 
+/// How far past the round's contact with the sphere, in round sizes along the sphere, a point of
+/// a wall's foot is taken as one the round reaches, for the cut of [`SphereWall::near`]. A
+/// choice, as [`SPHERE_BOX`]: the application sees whether the round ended on the near side.
+pub const SPHERE_PAST: f64 = 0.5;
+
+/// How far behind the hindmost point of the foot the round reaches ([`SPHERE_PAST`]) the cut of
+/// [`SphereWall::near`] stands, in round sizes: clear of the round. A choice too.
+pub const SPHERE_BEHIND: f64 = 0.5;
+
+/// How far two rims' cones ([`contact_rays`]) may differ, in the axes' cosine and in the half
+/// angles, to be one cone: the rims are then pieces of one circle.
+const SAME_RAYS: f64 = 1e-9;
+
+/// The most the sine between a face's normal and the cut's may be for the face to lie on the cut
+/// ([`on_near_cut_face`]).
+const SAME_PLANE: f64 = 1e-6;
+
+/// The least length of the cross product of two walls' unit normals for the two to give the
+/// direction the walls run along ([`walls_run`]).
+const RUN_APART: f64 = 0.1;
+
 /// A wall standing on a sphere beside a picked edge, for the application to carry on into the
 /// ball (the module docs).
 #[derive(Debug, Clone, PartialEq)]
@@ -1056,6 +1084,74 @@ pub struct SphereWall {
     pub depth: f64,
     /// How near a point is to an edge to lie on it, as [`WallColumn::tolerance`].
     pub tolerance: f64,
+    /// A plane ([`NearCut`]) that parts the wall's solid lengthwise: on its
+    /// normal's side, the part with the foot the round reaches, which can be carried on alone
+    /// where the whole cannot (a wall that leans far from the rim may never reach
+    /// [`Self::depth`] under the sphere). It holds the direction the walls run along
+    /// ([`walls_run`]), so it crosses them along their length, and stands [`SPHERE_BEHIND`]
+    /// sizes behind the foot's points within the round's cone of rays ([`contact_rays`]) opened
+    /// by [`SPHERE_PAST`] sizes. A choice, from samples of the foot: that the round ends on the
+    /// near part is the application's to see, in what it builds. The rest of the wall stays on
+    /// the part, and a round that reaches its foot is refused as running into it; a round that
+    /// reaches past the plane under the sphere, within the wall carried on, leaves the near
+    /// part's cut face bare there ([`on_near_cut_face`]). (ARGUED for what the round takes
+    /// off within the wall carried on being in one piece: a piece of it wholly behind the plane
+    /// and under the sphere would not show.) `None` where the round's place is not known, the walls have no one direction,
+    /// or the plane would take nothing off the foot.
+    pub near: Option<NearCut>,
+}
+
+/// The plane of [`SphereWall::near`], as the half of space on its near side for the application
+/// to cut with: a rectangle in the plane swept along its normal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearCut {
+    /// The rectangle in the plane, about the foot of the wall's middle on it, reaching past
+    /// the wall's box on every side.
+    pub corners: [Point3; 4],
+    /// The plane's unit normal, to the side of the foot the round reaches.
+    pub normal: Vec3,
+    /// How far to sweep the rectangle along the normal: past the wall's box.
+    pub reach: f64,
+}
+
+impl SphereWall {
+    /// Whether `p` lies on [`Self::near`]'s plane, within [`Self::tolerance`].
+    #[must_use]
+    pub fn on_near_cut(&self, p: Point3) -> bool {
+        self.near.is_some_and(|cut| {
+            let [at, ..] = cut.corners;
+            (p - at).dot(cut.normal).abs() <= self.tolerance
+        })
+    }
+}
+
+/// The direction walls with the unit outward `normals` run along: square to every normal, so
+/// along the cross product of each two, summed in the sense of the pair furthest from parallel.
+/// `None` where no two are [`RUN_APART`] from parallel. For walls swept along one line it is
+/// that line; for lofted ones a mean, which is a choice ([`SphereWall::near`]).
+fn walls_run(normals: &[Vec3]) -> Option<Vec3> {
+    let mut crosses = Vec::new();
+    for (i, a) in normals.iter().enumerate() {
+        for c in normals.iter().skip(i + 1) {
+            crosses.push(a.cross(*c));
+        }
+    }
+    let first = crosses
+        .iter()
+        .copied()
+        .max_by(|a, c| a.length().total_cmp(&c.length()))?;
+    // (a length that is no number gives no unit vector below)
+    if first.length() < RUN_APART {
+        return None;
+    }
+    let sum = crosses.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, c| {
+        if c.dot(first) < 0.0 {
+            sum - *c
+        } else {
+            sum + *c
+        }
+    });
+    sum.unitize().ok()
 }
 
 /// The sphere face `f` lies on exactly, its centre and radius, where the material beside the
@@ -1109,6 +1205,72 @@ fn over_face(
     };
     let out = face_normal_at_edge(k, b, q, g, outer)?.normal.value;
     Ok(Some((edge_point(k, b, q, 0.5)? - center).dot(out)))
+}
+
+/// The cone of rays from `center` that holds everything a round of `size` takes off under the
+/// sphere of `radius` about `center`, along the sphere's edge `q` with face `g`, which runs
+/// straight from it ([`straight_from`]) and on which the round ends ([`keeps_its_contact`]): its
+/// axis (unit) and its half angle. `None` where the ball's place is not found. The plan uses it
+/// to tell which points of a wall's foot the round reaches ([`SphereWall::near`]).
+///
+/// In each plane across the round (through `center`, the ball's centre `c` and its contacts)
+/// what the round takes off lies between the sphere from the edge to the ball's contact with it,
+/// the ball from that contact to the one with `g`, and `g` back to the edge
+/// ([`contact_depth`]). The contact with the sphere is on the line from `center` through `c`.
+/// The sphere's arc from it to the edge and the ball's arc from it to the other contact leave it
+/// along one tangent, each less than a half of its circle, whose centres are both on that line:
+/// both stay on the edge's side of the line, and so does `g`'s straight piece between their
+/// ends. `g` is a plane or a cone about an axis through `center`, so the edge is a circle
+/// about that axis (a plane's about its normal through `center`) and the lines through the
+/// contacts, all round, are a cone of rays about it. That cone is returned, about the axis's
+/// direction that has the edge inside.
+///
+/// With `n` the outward normal of `g` at the edge's point `x` and `s = (x - center) . n`
+/// ([`over_face`]), `g`'s line is `center + t l + s n` with `l` the unit vector along
+/// `x - center - s n`, the edge at `t = sqrt(R^2 - s^2)`, and the ball's centre at
+/// `t = sqrt((R - r)^2 - (s - r)^2)`, `s - r` above ([`contact_depth`]).
+fn contact_rays(
+    k: &Kernel,
+    b: &mut Brep,
+    g: FaceId,
+    q: EdgeId,
+    (center, radius): (Point3, f64),
+    size: f64,
+) -> Result<Option<(Vec3, f64)>> {
+    let Some(outer) = crate::topology::face::p2::outer_faceuse(b, g)? else {
+        return Ok(None);
+    };
+    let out = face_normal_at_edge(k, b, q, g, outer)?.normal.value;
+    let from = edge_point(k, b, q, 0.5)? - center;
+    let axis = if outward_plane(k, b, g).is_ok() {
+        out
+    } else if let Some(Implicit::Cone { axis, .. }) = exact_implicit_of(k, b, g)? {
+        axis
+    } else {
+        return Ok(None);
+    };
+    let (Ok(axis), Ok(out)) = (axis.unitize(), out.unitize()) else {
+        return Ok(None);
+    };
+    let over = from.dot(out);
+    let inner = radius - size;
+    // the squares of the edge's and of the ball's centre's place along `g`'s line
+    let edge_along = radius * radius - over * over;
+    let ball_along = inner * inner - (over - size) * (over - size);
+    if !(inner > 0.0 && edge_along > 0.0 && ball_along >= 0.0) {
+        return Ok(None);
+    }
+    let line = (from - out * over) * (1.0 / edge_along.sqrt());
+    let contact = (line * ball_along.sqrt() + out * (over - size)) * (1.0 / inner);
+    let rim = det::acos((axis.dot(from) / radius).clamp(-1.0, 1.0));
+    let touch = det::acos(axis.dot(contact).clamp(-1.0, 1.0));
+    // about the axis where the contact is further from it than the edge, about its opposite
+    // where it is nearer
+    Ok(Some(if touch >= rim {
+        (axis, touch)
+    } else {
+        (axis * -1.0, crate::math::PI - touch)
+    }))
 }
 
 /// Whether a round of the `picked` edges of the sphere about `center` has its contact with face
@@ -1198,6 +1360,8 @@ pub fn plan_on_spheres(
             let mut rims = Vec::new();
             let mut deepest = Some(0.0_f64);
             let mut kept = true;
+            // the cone that holds what the rounds take off, where every rim has the same one
+            let mut near: Option<Option<(Vec3, f64)>> = None;
             for &q in picked {
                 let faces = edge::faces(b, q, None)?;
                 if faces.contains(&f) {
@@ -1212,6 +1376,15 @@ pub fn plan_on_spheres(
                                 kept &=
                                     keeps_its_contact(k, b, g, picked, center, from, tolerance)?;
                             }
+                            let rays = contact_rays(k, b, g, q, (center, radius), size)?;
+                            near = Some(match near {
+                                None => rays,
+                                Some(first) => first.zip(rays).and_then(|(a, c)| {
+                                    let same = a.0.dot(c.0) >= 1.0 - SAME_RAYS
+                                        && (a.1 - c.1).abs() <= SAME_RAYS;
+                                    same.then_some(a)
+                                }),
+                            });
                             contact
                         }
                         _ => None,
@@ -1245,7 +1418,10 @@ pub fn plan_on_spheres(
             for chain in loops(b, &feet)?.unwrap_or_default() {
                 let feet: Vec<EdgeId> = chain.into_iter().map(|(g, _)| g).collect();
                 let ball = (center, radius);
-                if let Some(wall) = sphere_wall(k, b, f, ball, feet, &rims, (size, depth))? {
+                // only where every round ends on the face beside its rim is its place known
+                let near = near.flatten().filter(|_| kept);
+                let wall = sphere_wall(k, b, f, ball, feet, &rims, (size, depth, near))?;
+                if let Some(wall) = wall {
                     out.push(wall);
                 }
             }
@@ -1255,8 +1431,9 @@ pub fn plan_on_spheres(
 }
 
 /// The [`SphereWall`] of the loop `feet` of face `f`, on the sphere of centre and radius `ball`,
-/// for a `round` of a size that carries the wall on by a depth ([`SphereWall::depth`]); `None`
-/// where it is past the reach of the picked edges `rims` or on no half of the sphere.
+/// for a `round` of a size that carries the wall on by a depth ([`SphereWall::depth`]) and takes
+/// nothing off outside a cone of rays ([`contact_rays`], for [`SphereWall::near`]); `None` where
+/// it is past the reach of the picked edges `rims` or on no half of the sphere.
 fn sphere_wall(
     k: &Kernel,
     b: &mut Brep,
@@ -1264,15 +1441,31 @@ fn sphere_wall(
     ball: (Point3, f64),
     feet: Vec<EdgeId>,
     rims: &[EdgeId],
-    round: (f64, f64),
+    round: (f64, f64, Option<(Vec3, f64)>),
 ) -> Result<Option<SphereWall>> {
     let (center, radius) = ball;
-    let (size, depth) = round;
+    let (size, depth, rays) = round;
     let mut near = f64::INFINITY;
     // the longest step between samples, added to the box's margin ([`SPHERE_BOX`]: no bound)
     let mut step = 0.0_f64;
     let mut points = Vec::new();
+    // each wall's outward normal at the middle of its foot
+    let mut normals = Vec::new();
     for &g in &feet {
+        for w in edge::faces(b, g, None)? {
+            if w == f {
+                continue;
+            }
+            if let Some(outer) = crate::topology::face::p2::outer_faceuse(b, w)? {
+                if let Ok(n) = face_normal_at_edge(k, b, g, w, outer)?
+                    .normal
+                    .value
+                    .unitize()
+                {
+                    normals.push(n);
+                }
+            }
+        }
         let mut last: Option<Point3> = None;
         for i in 0..=SAMPLES {
             let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
@@ -1302,6 +1495,36 @@ fn sphere_wall(
     if !(low.is_finite() && low > step) {
         return Ok(None);
     }
+    // the cut that parts the foot the round reaches from the rest
+    let cut = || -> Option<(Point3, Vec3)> {
+        let (axis, angle) = rays?;
+        let run = walls_run(&normals)?;
+        // towards the rim along the sphere at the foot's middle: towards the cone's axis. The
+        // plane holds the walls' direction and the sphere's tangent across that one, so that
+        // it leaves the sphere there along the round's contact line
+        let toward = axis - up * axis.dot(up);
+        let normal = run.cross(up.cross(toward)).unitize().ok()?;
+        let normal = if normal.dot(toward) < 0.0 {
+            normal * -1.0
+        } else {
+            normal
+        };
+        let cosine = det::cos((angle + SPHERE_PAST * size / radius).min(crate::math::PI));
+        let height = |p: &Point3| (*p - center).dot(normal);
+        let reached = points
+            .iter()
+            .filter(|p| {
+                let from = **p - center;
+                from.dot(axis) >= cosine * from.length()
+            })
+            .map(height)
+            .fold(f64::INFINITY, f64::min);
+        let at = reached - SPHERE_BEHIND * size;
+        // (a filter on the samples: a cut that takes nothing off the foot is not made)
+        (at.is_finite() && points.iter().any(|p| height(p) < at))
+            .then_some((center + normal * at, normal))
+    };
+    let cut = cut();
     let grow = SPHERE_BOX * size + step;
     let outline: Vec<WallPiece> = points
         .iter()
@@ -1311,6 +1534,31 @@ fn sphere_wall(
     let Some(box_corners) = box_around(&outline, bottom, up, grow) else {
         return Ok(None);
     };
+    let height = radius + grow - (low - grow);
+    // the cut's half of space: from a square in its plane about the point `at`, past the box's
+    // farthest corner from it on every side
+    let near = cut.and_then(|(at, normal)| {
+        let [c0, c1, c2, c3] = box_corners;
+        let top = up * height;
+        let reach = [c0, c1, c2, c3, c0 + top, c1 + top, c2 + top, c3 + top]
+            .into_iter()
+            .map(|c| (c - at).length())
+            .fold(0.0, f64::max)
+            * 2.0;
+        let u = normal.cross(up).unitize().ok()?;
+        let v = normal.cross(u);
+        let corners = [
+            at - u * reach - v * reach,
+            at + u * reach - v * reach,
+            at + u * reach + v * reach,
+            at - u * reach + v * reach,
+        ];
+        Some(NearCut {
+            corners,
+            normal,
+            reach,
+        })
+    });
     Ok(Some(SphereWall {
         face: f,
         center,
@@ -1318,10 +1566,11 @@ fn sphere_wall(
         feet,
         box_corners,
         up,
-        height: radius + grow - (low - grow),
+        height,
         // the wall's solid lies outside the ball: its normals on the sphere point to the centre
         depth,
         tolerance: sphere_tolerance(k, b, size),
+        near,
     }))
 }
 
@@ -1366,4 +1615,24 @@ pub fn on_feet(k: &Kernel, b: &mut Brep, wall: &SphereWall, points: &[Point3]) -
         }
     }
     Ok(true)
+}
+
+/// Whether a face of `b` lies on the plane of `wall`'s cut ([`SphereWall::near`]): a flat face
+/// whose plane is that one, within [`SphereWall::tolerance`] at the face's own point and in the
+/// normals' sine.
+///
+/// # Errors
+/// The kernel's, reading the faces.
+pub fn on_near_cut_face(k: &Kernel, b: &Brep, wall: &SphereWall) -> Result<bool> {
+    let Some(NearCut { normal, .. }) = wall.near else {
+        return Ok(false);
+    };
+    for f in b.face_list().to_vec() {
+        if let Ok((point, out)) = outward_plane(k, b, f) {
+            if out.cross(normal).length() <= SAME_PLANE && wall.on_near_cut(point) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
