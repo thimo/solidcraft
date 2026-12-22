@@ -30699,9 +30699,9 @@ mod round_into_wall {
     /// that and carries the leg on by two rounds.
     #[test]
     fn a_ball_flat_round_over_a_pocket_beside_a_leg_is_trimmed_by_the_pockets_wall() {
-        all_fixes();
         const WALL: f64 = 15.0;
         const FLOOR: f64 = 6.5;
+        all_fixes();
         let r = 2.0_f64;
         let ball = make_sphere([0.0; 3], BALL).unwrap();
         let above = make_box([-20.0, -20.0, FLAT], [40.0, 40.0, 20.0]).unwrap();
