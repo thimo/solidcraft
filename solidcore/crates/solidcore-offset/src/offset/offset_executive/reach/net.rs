@@ -3415,7 +3415,7 @@ mod tests {
     fn damped_newton_steps_reach_a_root_the_full_steps_overshoot() {
         let at = |[u, v]: [f64; 2]| -> Result<Linearised<2>> {
             Ok(Some((
-                [u.atan(), v - 0.5],
+                [crate::math::det::atan(u), v - 0.5],
                 [[1.0 / (1.0 + u * u), 0.0], [0.0, 1.0]],
             )))
         };

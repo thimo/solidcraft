@@ -1011,6 +1011,13 @@ pub fn contact_depth(radius: f64, size: f64, over: f64) -> Option<f64> {
     Some((radius - contact).max(0.0))
 }
 
+/// How far a wall on a sphere is carried on into the ball, in round sizes, where the round is
+/// not known to end on the face beside the rim ([`keeps_its_contact`]): it runs over that face's
+/// far edge onto whatever lies past it, deeper than [`contact_depth`]. The rolling ball still
+/// touches the sphere from inside, so its centre is one size under it and none of its points
+/// lies more than two sizes under.
+pub const SPHERE_DEPTH: f64 = 2.0;
+
 /// How far below the round's deepest point ([`contact_depth`]) a wall on a sphere is carried on
 /// into the ball, in round sizes: the bottom of what is carried lies clear under what the round
 /// takes off, and no deeper than that needs. A wall that leans may leave the ball's inside
@@ -1044,7 +1051,8 @@ pub struct SphereWall {
     pub height: f64,
     /// The move of the wall's faces on the sphere along their outward normals, which point into
     /// the ball: the round's deepest point under the sphere ([`contact_depth`]) and
-    /// [`SPHERE_MARGIN`] sizes more.
+    /// [`SPHERE_MARGIN`] sizes more, or [`SPHERE_DEPTH`] sizes where the round may run on past
+    /// the face beside its rim.
     pub depth: f64,
     /// How near a point is to an edge to lie on it, as [`WallColumn::tolerance`].
     pub tolerance: f64,
@@ -1103,6 +1111,46 @@ fn over_face(
     Ok(Some((edge_point(k, b, q, 0.5)? - center).dot(out)))
 }
 
+/// Whether a round of the `picked` edges of the sphere about `center` has its contact with face
+/// `g`, `contact` from `center`, on `g` ([`contact_depth`] holds only then): every other edge of
+/// `g` lies on a sphere about `center` (within `tolerance`) of a radius less than `contact` by
+/// more than `tolerance`, or is a seam of `g`, with `g` on both its sides, which ends nothing.
+/// Each point of an edge on such a sphere is nearer `center` than the contact, so the
+/// band of `g` from the rim to the contact, where the distance from `center` runs from the
+/// sphere's radius down to `contact`, has no edge of `g` in it but the rim. An edge on anything
+/// else (a pocket's wall, a face that ends the rim, a part of the rim that is not picked) is not
+/// placed, and the answer is no.
+fn keeps_its_contact(
+    k: &Kernel,
+    b: &mut Brep,
+    g: FaceId,
+    picked: &[EdgeId],
+    center: Point3,
+    contact: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    for e in face4::edges(b, g, None, false, None)? {
+        if picked.contains(&e) {
+            continue;
+        }
+        let (mut seam, mut nearer) = (true, false);
+        for other in edge::faces(b, e, None)? {
+            if other == g {
+                continue;
+            }
+            seam = false;
+            if let Some(Implicit::Sphere { centre, radius }) = exact_implicit_of(k, b, other)? {
+                nearer |=
+                    (centre - center).length() <= tolerance && radius + 2.0 * tolerance < contact;
+            }
+        }
+        if !(seam || nearer) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// How near a point of `b` is to an edge to lie on it, for a round of `size`, as
 /// [`WallColumn::tolerance`].
 fn sphere_tolerance(k: &Kernel, b: &Brep, size: f64) -> f64 {
@@ -1116,8 +1164,10 @@ fn sphere_tolerance(k: &Kernel, b: &Brep, size: f64) -> f64 {
 /// `size` fits against, and a sphere of more than the radius the wall is carried on by
 /// ([`SphereWall::depth`]). The centre's height over the other face is taken `tolerance` lower
 /// than it is at the edge's middle (so the contact deeper), as a cone's axis passes the centre
-/// only within that. The loop lies on less than a half of the sphere, so the sphere within it
-/// projects within its outline. Empty where there is none.
+/// only within that. Where a round is not known to end on the face beside its rim
+/// ([`keeps_its_contact`]) the wall is carried on by [`SPHERE_DEPTH`] sizes. The loop lies on
+/// less than a half of the sphere, so the sphere within it projects within its outline. Empty
+/// where there is none.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for no edges or a size not finite and positive; the kernel's
@@ -1147,6 +1197,7 @@ pub fn plan_on_spheres(
             let tolerance = sphere_tolerance(k, b, size);
             let mut rims = Vec::new();
             let mut deepest = Some(0.0_f64);
+            let mut kept = true;
             for &q in picked {
                 let faces = edge::faces(b, q, None)?;
                 if faces.contains(&f) {
@@ -1154,15 +1205,29 @@ pub fn plan_on_spheres(
                     let mut others = faces.into_iter().filter(|g| *g != f);
                     let contact = match (others.next(), others.next()) {
                         (Some(g), None) if straight_from(k, b, g, center, tolerance)? => {
-                            over_face(k, b, g, q, center)?
-                                .and_then(|over| contact_depth(radius, size, over - tolerance))
+                            let contact = over_face(k, b, g, q, center)?
+                                .and_then(|over| contact_depth(radius, size, over - tolerance));
+                            if let Some(depth) = contact {
+                                let from = radius - depth;
+                                kept &=
+                                    keeps_its_contact(k, b, g, picked, center, from, tolerance)?;
+                            }
+                            contact
                         }
                         _ => None,
                     };
                     deepest = deepest.zip(contact).map(|(d, c)| d.max(c));
                 }
             }
-            let Some(depth) = deepest.map(|d| d + SPHERE_MARGIN * size) else {
+            // the contact's depth where every round ends on the face beside its rim, the
+            // rolling ball's whole width where one may run on past that face
+            let Some(depth) = deepest.map(|d| {
+                if kept {
+                    d + SPHERE_MARGIN * size
+                } else {
+                    SPHERE_DEPTH * size
+                }
+            }) else {
                 continue;
             };
             if radius <= depth {

@@ -30685,6 +30685,48 @@ mod round_into_wall {
         ball_rim_round_takes(&legged_ball(leg), 2.0, expect);
     }
 
+    /// Beside a leg, with the flat narrowed by a round pocket of radius 15 about the axis, 0.5
+    /// deep: the flat is a ring from 15 to the rim at 15.93, and the round of 2 would touch it
+    /// `sqrt(15.4^2 - 5^2) = 14.57` from the axis, over the pocket. The round keeps its section
+    /// and is trimmed by the pocket's wall, as a blend that overflows a face is: it takes the
+    /// rings of [`flat_rings`] outside the pocket, from 15 at the heights where the rolling
+    /// ball's arc lies within the wall, above the pocket's floor at 6.5. The arc is at 15 where
+    /// `sqrt(4 - (z - 5)^2) = 15 - sqrt(212.16)`, a break of the integrand, at 6.95. The leg
+    /// holds `|y| < 6` below its top at 6, under the pocket's floor.
+    ///
+    /// Nothing the round takes is deeper under the sphere than its contact with the flat's
+    /// plane, 1.24. The flat's inner edge lies on the pocket's wall, so the plan does not know
+    /// that and carries the leg on by two rounds.
+    #[test]
+    fn a_ball_flat_round_over_a_pocket_beside_a_leg_is_trimmed_by_the_pockets_wall() {
+        all_fixes();
+        const WALL: f64 = 15.0;
+        const FLOOR: f64 = 6.5;
+        let r = 2.0_f64;
+        let ball = make_sphere([0.0; 3], BALL).unwrap();
+        let above = make_box([-20.0, -20.0, FLAT], [40.0, 40.0, 20.0]).unwrap();
+        let cut = boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap();
+        let pocket = make_cylinder([0.0, 0.0, FLOOR], WALL, 10.0).unwrap();
+        let cut = boolean(cut, pocket, BooleanOp::Subtract).unwrap().unwrap();
+        let b = boolean(cut, square_leg(), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let (whole, heights) = flat_rings(r);
+        let outside = move |z: f64| {
+            let [(a, s), none] = whole(z);
+            [(if z > FLOOR { a.max(WALL) } else { a }, s), none]
+        };
+        let rc = ((BALL - r).powi(2) - (FLAT - r).powi(2)).sqrt();
+        let at_wall = FLAT - r + (r * r - (WALL - rc).powi(2)).sqrt();
+        let expect = rim_taken(&outside, heights, &[6.0, FLOOR, at_wall], &|_, z| {
+            (z < 6.0).then_some((-6.0, 6.0))
+        });
+        // the pocket's wall cuts the round: less than beside the leg alone
+        assert!(rel(expect, ball_rim_taken(r, |_| 6.0)) > 1e-4);
+        let got = ball_rim_round(&b, r);
+        assert!(rel(got, expect) < 1e-7, "took {got}, expected {expect}");
+    }
+
     /// At 1.5 the contact line on the ball is at 5.5 x 17.4 / 15.9 = 6.02, clear of the leg: the
     /// round is the whole ring, built without the leg being carried on.
     #[test]

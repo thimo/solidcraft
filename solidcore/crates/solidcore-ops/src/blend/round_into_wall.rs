@@ -664,6 +664,148 @@ mod tests {
         .unwrap()
     }
 
+    /// How deep the plan carries the leg of `b` on for a round of 2 of the flat's rim: `b` is a
+    /// ball of radius 17.4 about the origin cut flat at z = 7, with a leg on it, and the rim is
+    /// in two edges, through (-rho, 0, 7) and (rho, rho, 7) / sqrt 2, `rho^2 = 17.4^2 - 7^2`.
+    fn carried_depths(b: &Body) -> Vec<f64> {
+        with_body("carried_depths", b, |k, brep| {
+            let rho = (17.4_f64 * 17.4 - 49.0).sqrt();
+            let d = rho * std::f64::consts::FRAC_1_SQRT_2;
+            let mut picked = Vec::new();
+            for &e in &brep.edge_list().to_vec() {
+                for q in [Vec3::new(-rho, 0.0, 7.0), Vec3::new(d, d, 7.0)] {
+                    let near = solidcore::query::api_queries::edge_closest_point(k, brep, e, q)?;
+                    if near.closest.distance < 1e-9 && !picked.contains(&e) {
+                        picked.push(e);
+                    }
+                }
+            }
+            let walls = plan_on_spheres(k, brep, &picked, 2.0)?;
+            Ok(Ok::<_, Error>(Some(
+                walls.iter().map(|w| w.depth).collect::<Vec<_>>(),
+            )))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    }
+
+    /// A leg is carried on into the ball as deep as the round's contact with the flat, and a
+    /// quarter of the round more, only where the flat holds that contact; two rounds deep where
+    /// the round may run over the flat's inner edge.
+    ///
+    /// The ball of radius 17.4 is cut flat at z = 7 and a leg 12 square stands on it along x.
+    /// The round of 2 touches the flat `sqrt(15.4^2 - 5^2) = 14.57` from the axis, so
+    /// `sqrt(212.16 + 49) = sqrt(261.16) = 16.16` from the middle: 1.24 under the sphere, and
+    /// the flat's rim is 15.93 from the axis.
+    ///
+    /// - The plain flat has no edge but the rim: `17.4 - sqrt(261.16) + 0.5`.
+    /// - A hollow of radius 10 about the middle leaves the flat a ring from
+    ///   `sqrt(100 - 49) = 7.14`; its inner edge lies on the sphere of 10, nearer than 16.16:
+    ///   the same.
+    /// - A hollow of radius 16.5 leaves it from `sqrt(272.25 - 49) = 14.94`, outside the
+    ///   contact at 14.57, its edge 16.5 from the middle, further than 16.16: the round runs
+    ///   over that edge, and the leg is carried on by 4.
+    /// - A round pocket of radius 15 about the axis, from z = 4 up, leaves the flat from 15,
+    ///   outside the contact too, its inner edge on a cylinder: by 4.
+    #[test]
+    fn a_wall_on_a_sphere_is_carried_two_sizes_deep_where_the_round_may_leave_the_flat() {
+        session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+        let cut = |with: Option<Body>| {
+            let ball = crate::make_sphere([0.0; 3], 17.4).unwrap();
+            let above = crate::make_box([-20.0, -20.0, 7.0], [40.0, 40.0, 20.0]).unwrap();
+            let mut b = crate::boolean::boolean(ball, above, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            if let Some(tool) = with {
+                b = crate::boolean::boolean(b, tool, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            let leg = crate::make_box([10.0, -6.0, -6.0], [20.0, 12.0, 12.0]).unwrap();
+            crate::boolean::boolean(b, leg, BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let contact = 17.4 - 261.16_f64.sqrt() + 0.5;
+        let cases = [
+            (None, contact),
+            (Some(crate::make_sphere([0.0; 3], 10.0).unwrap()), contact),
+            (Some(crate::make_sphere([0.0; 3], 16.5).unwrap()), 4.0),
+            (
+                Some(make_cylinder([0.0, 0.0, 4.0], 15.0, 10.0).unwrap()),
+                4.0,
+            ),
+        ];
+        for (i, (with, expect)) in cases.into_iter().enumerate() {
+            let depths = carried_depths(&cut(with));
+            assert_eq!(depths.len(), 1, "case {i}: {depths:?}");
+            // (the plan takes the flat a tolerance nearer the middle)
+            assert!(
+                (depths[0] - expect).abs() < 1e-5,
+                "case {i}: {depths:?}, expected {expect}"
+            );
+        }
+    }
+
+    /// The same beside a cone of rays from the ball's middle through the flat's rim, in the
+    /// flat's place: the middle lies on the cone, so the round's contact is
+    /// `sqrt(17.4^2 - 2 x 2 x 17.4) = sqrt(233.16) = 15.27` from it. The cone's face has a seam
+    /// along one ray, which is no end of the face.
+    ///
+    /// - The cone down to its apex has no edge but the rim and the seam:
+    ///   `17.4 - sqrt(233.16) + 0.5`.
+    /// - A hollow of radius 14.4 about the middle ends the face nearer than 15.27: the same.
+    /// - A hollow of radius 16 ends it further than 15.27: by 4.
+    #[test]
+    fn a_wall_on_a_sphere_beside_a_cone_of_rays_is_carried_by_the_rounds_contact_with_it() {
+        session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+        let rho = (17.4_f64 * 17.4 - 49.0).sqrt();
+        let cut = |hollow: Option<f64>| {
+            // the cone from its apex at the middle up to twice the rim's height and radius,
+            // turned so that its seam runs up the side of +y
+            let cone = crate::make_cone([0.0; 3], 2.0 * rho, 0.0, 14.0).unwrap();
+            cone.transform(&[
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 14.0, 1.0],
+            ])
+            .unwrap();
+            let ball = crate::make_sphere([0.0; 3], 17.4).unwrap();
+            let above = crate::make_box([-20.0, -20.0, 14.0], [40.0, 40.0, 20.0]).unwrap();
+            let mut b = crate::boolean::boolean(ball, above, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            b = crate::boolean::boolean(b, cone, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            if let Some(radius) = hollow {
+                let tool = crate::make_sphere([0.0; 3], radius).unwrap();
+                b = crate::boolean::boolean(b, tool, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            // (the leg starts 14.5 out, where the cone is `7 x 14.5 / rho = 6.37` high, over its
+            // top at 6)
+            let leg = crate::make_box([14.5, -6.0, -6.0], [16.0, 12.0, 12.0]).unwrap();
+            crate::boolean::boolean(b, leg, BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let contact = 17.4 - 233.16_f64.sqrt() + 0.5;
+        let cases = [(None, contact), (Some(14.4), contact), (Some(16.0), 4.0)];
+        for (i, (with, expect)) in cases.into_iter().enumerate() {
+            let depths = carried_depths(&cut(with));
+            assert_eq!(depths.len(), 1, "case {i}: {depths:?}");
+            // (the plan takes the flat a tolerance nearer the middle)
+            assert!(
+                (depths[0] - expect).abs() < 1e-5,
+                "case {i}: {depths:?}, expected {expect}"
+            );
+        }
+    }
+
     /// rev-49 and krev on #34792: the rim round into a boss touching the rim, which main builds
     /// through the boss's closed loop, still builds where the open run's column (the drafted
     /// block's leaning walls, new with T-7242) fails: the build is forced to fail whenever an
