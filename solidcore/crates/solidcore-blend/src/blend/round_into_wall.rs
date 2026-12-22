@@ -1647,7 +1647,7 @@ fn sphere_wall(
                 let within = if c - fine > half {
                     (c - fine) - ((c - fine) * (c - fine) - half * half).sqrt()
                 } else {
-                    (c + fine).clamp(0.0, half)
+                    (c + fine).max(0.0).min(half)
                 };
                 within - (*p - at).dot(out)
             })
