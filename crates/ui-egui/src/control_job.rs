@@ -3761,6 +3761,7 @@ fn finish_background_break_link_job(
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
     let was_empty = slot.session.undo.len() <= 2 && slot.session.world_state().is_ok_and(|world| world.bodies.is_empty());
+    let design_before = slot.session.design_revision();
     let result = match worker {
         Ok(Ok(computed)) => {
             let accepted = if req.chat_turn.is_some() {
@@ -3814,6 +3815,7 @@ fn finish_background_break_link_job(
     if let Some(level) = level {
         reply["param_check"] = json!(level.name());
     }
+    crate::control::say_revisions(&mut reply, design_before, slot.session.design_revision());
     let _ = req.reply.send(reply);
     false
 }
@@ -5422,6 +5424,7 @@ mod tests {
         h.app.run("doc.open", json!({"path": asm_path})).unwrap();
         h.app.session.settle_feature_checks(true);
         let doc_a = h.app.session.document_id.clone();
+        let before = h.app.session.design_revision();
 
         // Open Tab B and leave Tab A in the background.
         crate::documents::new_tab(&mut h.app);
@@ -5465,6 +5468,9 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), 1, "background tab undo recorded");
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.links.len(), 1, "background tab undo restores link");
+        // #41617: the reply says which design it ran on and which it left.
+        assert_eq!(got["revisions"]["before"], before, "{got}");
+        assert!(got["revisions"]["after"].as_u64().is_some_and(|after| after != before), "{got}");
     }
 
     /// #35347: a concurrent user edit while `Work::BreakLink` computes on the worker must never be

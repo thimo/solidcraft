@@ -5696,6 +5696,8 @@ fn an_app_with_every_connection_taken_refuses_the_call_unrun() {
     assert!(text.contains("refused this call without running it") && !text.contains("may have run"), "{text}");
     let e = remote.call("engine.execute", json!({"command": "solid.box"})).unwrap_err();
     assert!(e.contains("refused this call without running it") && !e.contains("may have quit"), "{e}");
+    // #41617: a rollback goes on comparing with the step before it.
+    assert_eq!(remote.last_revisions(), crate::backend::Revisions::Unsaid);
     assert_eq!(remote.call("engine.execute", json!({"command": "solid.box"})).unwrap(), "ran");
     app.join().unwrap();
 }
@@ -12616,4 +12618,40 @@ fn a_steps_own_doings_are_not_someone_elses_edit() {
     assert_eq!(after(&[(said(Some(1), 2), true), (Unsaid, false)]), Ok(Some(2)), "never sent");
     assert_eq!(after(&[(said(Some(1), 2), true), (NoReply, false)]), Ok(None), "no reply");
     assert!(after(&[(said(Some(1), 2), true), (said(Some(3), 4), true)]).is_err(), "someone else's");
+}
+
+/// A restore that was sent twice may have failed on its own first run: the reply says that it is
+/// not known whether the design went back. After a refusal nothing more is sent: the checkpoint's
+/// number may be another one's in the design shown by then.
+#[test]
+fn a_restore_sent_twice_is_not_someone_elses_edit() {
+    use crate::backend::Revisions::{self, Said};
+    use crate::own_steps::{OwnSteps, explained};
+    struct Moved(Revisions, usize);
+    impl crate::Backend for Moved {
+        fn call(&mut self, _method: &str, _params: Value) -> Result<Value, String> {
+            self.1 += 1;
+            Err("refused to restore checkpoint 7: design revision moved from 1 to 2 (external edit detected)".into())
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+        fn last_revisions(&self) -> Revisions {
+            self.0
+        }
+    }
+    let cases = [
+        (Said { before: None, after: 1 }, "did not confirm"),
+        (Revisions::NoReply, "did not confirm"),
+        (Said { before: Some(1), after: 1 }, "someone else"),
+    ];
+    for (said, says) in cases {
+        let mut b = Moved(said, 0);
+        let why = OwnSteps::begin(&b).go_back(&mut b, 7).unwrap_err();
+        assert!(why.contains(says) && explained(&why), "{said:?}: {why}");
+        assert_eq!(b.1, 1, "{said:?}: the restore and nothing after it");
+    }
 }

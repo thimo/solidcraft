@@ -476,6 +476,8 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         reply["undone"] = json!(undone);
         if let Some(why) = refused {
             reply["rollback_refused"] = json!(why);
+        }
+        if dry_run && !went_back && rollback_steps > 0 {
             // A dry run that left its steps in the design did not do what was asked.
             reply["ok"] = json!(false);
             is_error = true;
@@ -501,5 +503,6 @@ commands, its own maths, loops and checks, in one call. Commands are functions t
 height: 8})`; a failure throws (`e.error.message`). Checked steps: `solid.extrude({...}, {expect: {bodies: 1, volume_mm3: 48000}})`, \
 `expect({...})` anywhere, `check(ok, \"what\")`. The run stops at the first wrong step (uncaught error, failed expectation, a step \
 that leaves a feature failing), names its line in `error` and `failed_step`, and rolls the design back. The reply lists each step's \
-line and delta, `value` (last expression) and `output` (console.log). `dry_run: true` measures, then puts the design back. Guide and \
+line and delta, `value` (last expression) and `output` (console.log). `dry_run: true` measures, then puts the design back. With `rollback_refused` the design did not go back, or that is not known: \
+inspect it before running the script again. Guide and \
 examples: skill_reference {skill: \"solidcraft-modeling\", file: \"code-mode.md\"}; typed signatures: engine.script_types.";

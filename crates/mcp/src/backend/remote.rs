@@ -258,6 +258,10 @@ impl Remote {
         // Every connection the app serves is taken (#10967): it ran nothing and closed this one.
         if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
             self.conn.disconnect();
+            // Sent twice, its first run may still be changing the design.
+            if !self.conn.resent() {
+                self.revisions = Revisions::Unsaid;
+            }
             return Err(CallError::Refused(format_too_many_connections(self.conn.addr(), &reply)));
         }
         self.echoed = echoed(&reply);

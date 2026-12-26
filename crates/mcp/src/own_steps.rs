@@ -8,14 +8,19 @@
 //! left comes after somebody else's change, and then the design is left as it is and the reply
 //! says so.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::backend::{Backend, DesignState, Revisions};
 
 /// Why a rollback was refused, for the reply's `rollback_refused`.
 const REFUSED: &str = "the design also changed outside these steps while they ran (someone else edited it, or the app finished rebuilding \
      a design saved by another version), and going back would have removed that change: the steps that ran are still in the design. \
-     Inspect it, and undo or delete what they made";
+     Inspect it, and undo or delete what they made before sending them again";
+
+/// Why it is not known whether the design went back: no reply to the restore came, or it was sent
+/// twice, and its own first run may be what the second one failed on. The app's error follows.
+const UNSURE: &str = "the app did not confirm that the design went back, and it may have: inspect it before undoing anything or sending \
+     the steps again";
 
 /// The design as the call's own steps leave it.
 #[derive(Default)]
@@ -54,27 +59,30 @@ impl OwnSteps {
         }
     }
 
-    /// Restore checkpoint `id`, unless that takes back somebody else's change.
+    /// Restore checkpoint `id`, unless that takes back somebody else's change. The checkpoint then
+    /// stays: a request to drop it could reach another design, shown meanwhile, that has its own
+    /// checkpoint of that number.
     ///
     /// # Errors
-    /// Why the design did not go back: [`refused`] tells another's change from a failed restore.
+    /// Why the design did not go back: [`explained`] tells what the caller must know from a failed
+    /// restore.
     pub(crate) fn go_back(&self, b: &mut dyn Backend, id: u64) -> Result<(), String> {
-        let back = if self.others {
-            Err(REFUSED.to_owned())
-        } else {
-            // The app compares once more in the restore itself, so no edit fits in between.
-            crate::tools::restore(b, id, self.left)
-                .map(|_: Value| ())
-                .map_err(|e| if e.contains("external edit detected") { REFUSED.to_owned() } else { e })
-        };
-        if back.as_ref().is_err_and(|e| refused(e)) {
-            crate::tools::forget_checkpoint(b, Some(id));
+        if self.others {
+            return Err(REFUSED.to_owned());
         }
-        back
+        // The app compares once more in the restore itself, so no edit fits in between.
+        match crate::tools::restore(b, id, self.left) {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(b.last_revisions(), Revisions::Said { before: None, .. }) => Err(format!("{UNSURE} ({e})")),
+            Err(e) if b.last_revisions() == Revisions::NoReply && !b.in_process() => Err(format!("{UNSURE} ({e})")),
+            Err(e) if e.contains("external edit detected") => Err(REFUSED.to_owned()),
+            Err(e) => Err(e),
+        }
     }
 }
 
-/// Whether [`OwnSteps::go_back`] gave this error because somebody else changed the design.
-pub(crate) fn refused(error: &str) -> bool {
-    error == REFUSED
+/// Whether [`OwnSteps::go_back`] gave this error for the reply's `rollback_refused`: somebody else
+/// changed the design, or it is not known whether it went back.
+pub(crate) fn explained(error: &str) -> bool {
+    error == REFUSED || error.starts_with(UNSURE)
 }
