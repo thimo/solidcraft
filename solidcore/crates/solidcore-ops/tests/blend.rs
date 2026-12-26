@@ -3457,7 +3457,7 @@ fn a_round_passes_a_very_short_edge_beside_a_rounded_corner() {
             let off = before - b.volume(1e-10).unwrap();
             let want = r * r * taken;
             assert!(
-                rel(off, want) < 1e-2,
+                (off - want).abs() < 1e-2 * want,
                 "back {back} r {r}: {off} off, want {want}"
             );
         }

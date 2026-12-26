@@ -840,16 +840,28 @@ fn side_of(
         }
     }
     let mut seams = Vec::new();
-    let mut at = 0;
-    while let Some(&f) = faces.get(at) {
-        let next_step = steps.get(at).copied().unwrap_or(0).saturating_add(2);
-        at += 1;
+    // the nearest face first, as a first step may count more than one across a seam: each face
+    // then keeps the least steps to it
+    let mut done = Vec::new();
+    while let Some((at, f, step)) = faces
+        .iter()
+        .zip(&steps)
+        .enumerate()
+        .filter(|(at, _)| !done.contains(at))
+        .min_by_key(|(at, (_, step))| (**step, *at))
+        .map(|(at, (&f, &step))| (at, f, step))
+    {
+        done.push(at);
+        let next_step = step.saturating_add(2);
         for &(g, beyond) in neighbours.seams(k, b, f, budget_deg)?.iter() {
             if g == e || seams.iter().any(|&(s, _)| s == g) {
                 continue;
             }
             seams.push((g, [f, beyond]));
-            if !faces.contains(&beyond) && faces.len() < 16 {
+            let known = faces.iter().position(|&x| x == beyond);
+            if let Some(step) = known.and_then(|i| steps.get_mut(i)) {
+                *step = next_step.min(*step);
+            } else if faces.len() < 16 {
                 faces.push(beyond);
                 steps.push(next_step);
                 // a face reached across a seam from one past a crease lies past that crease
