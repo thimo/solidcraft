@@ -247,9 +247,11 @@ impl WallColumn {
 
     /// Whether the part's material at `p`, on the column's face, may be given back with it:
     /// within its outline and, where that is one carried on past a leaning wall
-    /// ([`wide_outline`]), within the walls' own outline or behind one of the walls.
+    /// ([`wide_outline`]), within the walls' own outline or behind one of the walls. Nothing is
+    /// given back deeper in the part than the column reaches ([`Self::above`]).
     fn gives_back(&self, p: Point3) -> bool {
-        if !self.covers(p, self.tolerance) {
+        let too_deep = (p - self.at).dot(self.up) < -(self.above + self.tolerance);
+        if too_deep || !self.covers(p, self.tolerance) {
             return false;
         }
         let Some(own) = self.beside.filter(|_| self.leans()) else {
