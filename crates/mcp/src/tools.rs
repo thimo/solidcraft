@@ -13,6 +13,7 @@ use solidcraft_mcp_server::{Effect, object, string, tool};
 
 use crate::backend::{Backend, STILL_RUNNING};
 use crate::options::Options;
+use crate::own_steps::{self, OwnSteps};
 
 /// Most commands in one `batch` call.
 const MAX_BATCH: usize = 10_000;
@@ -1406,6 +1407,10 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn param_check(&self) -> solidcraft_engine::schema::ParamCheck {
         self.inner.param_check()
+    }
+
+    fn last_revisions(&self) -> crate::backend::Revisions {
+        self.inner.last_revisions()
     }
 
     fn app_options(&mut self) -> Result<Option<Value>, String> {
@@ -3375,9 +3380,14 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
 /// app is told to cancel whatever this client has running, on a connection of its own: coming
 /// late, that takes the way back itself, which then changed nothing. One cancel is sent, so it is
 /// asked once more; and waiting for it no longer looks at the call's cancel flag.
-fn restore(b: &mut dyn Backend, id: u64) -> Result<Value, String> {
+///
+/// With `expected`, only while the design is still at that revision ([`OwnSteps`]).
+pub(crate) fn restore(b: &mut dyn Backend, id: u64, expected: Option<u64>) -> Result<Value, String> {
     b.set_cancel_flag(None);
-    let params = json!({"checkpoint": id});
+    let mut params = json!({"checkpoint": id});
+    if let Some(revision) = expected {
+        params["expected_revision"] = json!(revision);
+    }
     match exec(b, "edit.restore_checkpoint", params.clone()) {
         Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params),
         back => back,
@@ -3395,24 +3405,25 @@ pub(crate) enum Undo {
 }
 
 impl Undo {
-    pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
+    pub(crate) fn begin(b: &mut dyn Backend) -> (Undo, OwnSteps) {
         match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
-            Some(id) => Undo::Checkpoint(id),
-            None => undo_depth(b).map_or(Undo::None, Undo::Depth),
+            Some(id) => (Undo::Checkpoint(id), OwnSteps::begin(b)),
+            None => (undo_depth(b).map_or(Undo::None, Undo::Depth), OwnSteps::default()),
         }
     }
 
     /// Go back: whether the design really is back where the batch started, and the number of
     /// steps undone. A failed rollback says so rather than reporting the flag the caller asked
-    /// for (#3242).
-    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
+    /// for (#3242). The third part is why a rollback was refused: somebody else changed the design
+    /// meanwhile ([`OwnSteps`]).
+    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize, own: &OwnSteps) -> (bool, u64, Option<String>) {
         match self {
-            Undo::Checkpoint(id) => match restore(b, id) {
-                Ok(_) => (true, steps as u64),
-                Err(_) => (false, 0),
+            Undo::Checkpoint(id) => match own.go_back(b, id) {
+                Ok(()) => (true, steps as u64, None),
+                Err(e) => (false, 0, own_steps::refused(&e).then_some(e)),
             },
             Undo::Depth(before) => {
-                let Some(after) = undo_depth(b) else { return (false, 0) };
+                let Some(after) = undo_depth(b) else { return (false, 0, None) };
                 let mut undone = 0u64;
                 for _ in before..after {
                     if exec(b, "edit.undo", json!({})).is_err() {
@@ -3420,10 +3431,10 @@ impl Undo {
                     }
                     undone += 1;
                 }
-                (undone == after.saturating_sub(before), undone)
+                (undone == after.saturating_sub(before), undone, None)
             }
             // Nothing remembered the design; only a first step that failed left nothing behind.
-            Undo::None => (steps == 0, 0),
+            Undo::None => (steps == 0, 0, None),
         }
     }
 
@@ -3542,7 +3553,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
     None
 }
 
-fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
+pub(crate) fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
     if let Some(id) = checkpoint_id {
         let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
     }
@@ -3554,6 +3565,7 @@ fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
 fn finish_dry_run(
     b: &mut dyn Backend,
     checkpoint_id: u64,
+    own: &OwnSteps,
     mut reply: Value,
     step_failed: bool,
     expect: Option<&Expect>,
@@ -3573,12 +3585,12 @@ fn finish_dry_run(
     let discarded = reply.as_object_mut().and_then(|o| o.remove("discarded")).and_then(|v| v.as_bool()) == Some(true);
     let back = if discarded {
         forget_checkpoint(b, Some(checkpoint_id));
-        Ok(Value::Null)
+        Ok(())
     } else {
-        restore(b, checkpoint_id)
+        own.go_back(b, checkpoint_id)
     };
     match back {
-        Ok(_) => {
+        Ok(()) => {
             if let Some(o) = reply.as_object_mut() {
                 o.insert("dry_run".into(), json!(true));
                 o.insert("rolled_back".into(), json!(true));
@@ -3603,6 +3615,8 @@ fn finish_dry_run(
             if let Some(exp) = expectation {
                 reply["expectation"] = exp;
             }
+            // The steps are still in the design: not what a dry run was asked to do.
+            reply["ok"] = json!(false);
             reply["dry_run"] = json!(true);
             reply["rolled_back"] = json!(false);
             reply["restore_error"] = json!(restore_error);
@@ -3990,10 +4004,15 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
+    // What the steps leave, for a rollback that takes back no one else's change.
+    let mut own = OwnSteps::default();
     let dry_checkpoint = if dry_run {
         match exec(b, "edit.checkpoint", json!({})) {
             Ok(v) => match v["checkpoint"].as_u64() {
-                Some(id) => Some(id),
+                Some(id) => {
+                    own = OwnSteps::begin(b);
+                    Some(id)
+                }
                 None => {
                     return BatchOutcome::err(json!(
                         "batch: `dry_run: true` requires edit.checkpoint to roll back the design, but the backend returned no checkpoint id"
@@ -4057,7 +4076,7 @@ fn batch_run(
                 }
                 return match dry_checkpoint {
                     // The app names the features its batch left failing (`failing`) itself.
-                    Some(id) => finish_dry_run(b, id, reply, is_err, expect, before.as_ref(), None),
+                    Some(id) => finish_dry_run(b, id, &OwnSteps::default(), reply, is_err, expect, before.as_ref(), None),
                     None => {
                         let mut reply = reply;
                         if !is_err {
@@ -4125,7 +4144,14 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
-    let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b) } else { Undo::None };
+    // From here the steps go one by one, so someone else can change the design between them.
+    let start = if dry_checkpoint.is_none() && rollback {
+        let (start, from) = Undo::begin(b);
+        own = from;
+        start
+    } else {
+        Undo::None
+    };
     // Every feature's error before the first step, to name the features the batch leaves failing.
     // (An app that runs the whole batch names them itself.) Not when a step opens, starts or
     // switches to another design: feature ids say nothing across designs.
@@ -4146,11 +4172,12 @@ fn batch_run(
             solidcraft_engine::batch_params::BatchRun::Params { steps: indices, changes } => {
                 if ctx.is_cancelled() {
                     let at = indices.first().copied().unwrap_or(results.len());
-                    return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
+                    return cancel_batch(b, start, &own, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
                 }
                 let watch = step_deltas.then(|| step_before(b, &mut last));
                 let combined = solidcraft_engine::batch_params::combined_params(&changes);
                 let (r, took) = timing::time(profile, || exec(b, "parameters.change", combined.clone()));
+                own.ran(b, "parameters.change", r.is_ok());
                 match r {
                     Ok(v) => {
                         if timed {
@@ -4178,7 +4205,7 @@ fn batch_run(
         };
         for i in singles {
             if ctx.is_cancelled() {
-                return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, i);
+                return cancel_batch(b, start, &own, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, i);
             }
             let Some(step) = steps.get(i) else { continue };
             let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
@@ -4189,6 +4216,9 @@ fn batch_run(
                 Some(id) => exec(b, id, params.clone()),
                 None => Err("missing `command`".to_string()),
             });
+            if let Some(id) = command {
+                own.ran(b, id, r.is_ok());
+            }
             if timed {
                 rows.push(took.to_json(i, command.unwrap_or_default()));
             }
@@ -4238,9 +4268,9 @@ fn batch_run(
                             "not_run": (i + 1..steps.len()).collect::<Vec<_>>(),
                             "results": results,
                         });
-                        return finish_dry_run(b, id, with_timings(reply, timed, rows, clock.ms()), true, None, None, None);
+                        return finish_dry_run(b, id, &own, with_timings(reply, timed, rows, clock.ms()), true, None, None, None);
                     }
-                    let (went_back, undone) = start.rollback(b, i);
+                    let (went_back, undone, refused) = start.rollback(b, i, &own);
                     // Only a rollback asked for is reported as one.
                     let rolled_back = rollback && went_back;
                     let mut failed = json!({"index": i, "command": command, "error": e});
@@ -4251,7 +4281,7 @@ fn batch_run(
                         failed["still_running"] = json!(true);
                         applied.push(i);
                     }
-                    let reply = json!({
+                    let mut reply = json!({
                         "ok": false,
                         "completed": i,
                         "failed": failed,
@@ -4261,6 +4291,9 @@ fn batch_run(
                         "not_run": (i + 1..steps.len()).collect::<Vec<_>>(),
                         "results": results,
                     });
+                    if let Some(why) = refused {
+                        reply["rollback_refused"] = json!(why);
+                    }
                     return BatchOutcome::err(with_timings(reply, timed, rows, clock.ms()));
                 }
             }
@@ -4268,7 +4301,7 @@ fn batch_run(
     }
     let mut reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
     if let Some(id) = dry_checkpoint {
-        return finish_dry_run(b, id, reply, false, expect, before.as_ref(), failures.as_ref());
+        return finish_dry_run(b, id, &own, reply, false, expect, before.as_ref(), failures.as_ref());
     }
     if let Some(failures) = &failures {
         note_failing(b, failures, &mut reply);
@@ -4331,6 +4364,7 @@ fn note_delta_ms(timed: bool, rows: &mut [Value], ms: f64) {
 fn cancel_batch(
     b: &mut dyn Backend,
     start: Undo,
+    own: &OwnSteps,
     dry_checkpoint: Option<u64>,
     rollback: bool,
     timed: bool,
@@ -4354,12 +4388,12 @@ fn cancel_batch(
             "not_run": (at..steps.len()).collect::<Vec<_>>(),
             "results": results,
         });
-        return finish_dry_run(b, id, with_timings(reply, timed, rows, total_ms), true, None, None, None);
+        return finish_dry_run(b, id, own, with_timings(reply, timed, rows, total_ms), true, None, None, None);
     }
-    let (went_back, undone) = start.rollback(b, completed);
+    let (went_back, undone, refused) = start.rollback(b, completed, own);
     let rolled_back = rollback && went_back;
     let applied: Vec<usize> = if rolled_back { Vec::new() } else { (0..completed).collect() };
-    let reply = json!({
+    let mut reply = json!({
         "ok": false,
         "cancelled": true,
         "completed": completed,
@@ -4370,6 +4404,9 @@ fn cancel_batch(
         "not_run": (at..steps.len()).collect::<Vec<_>>(),
         "results": results,
     });
+    if let Some(why) = refused {
+        reply["rollback_refused"] = json!(why);
+    }
     BatchOutcome::err(with_timings(reply, timed, rows, total_ms))
 }
 

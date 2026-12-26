@@ -2587,6 +2587,7 @@ impl SolveApp {
         let selected_before = self.session.selection.clone();
         let was_empty = self.session.undo.len() <= 2 && self.session.world_state().is_ok_and(|world| world.bodies.is_empty());
         self.docs.camera_recalled = false;
+        let design_before = self.session.design_revision();
         let result = match worker {
             Ok(Ok(computed)) => crate::agent_chat::with_tool_request(self, req.chat_turn.as_ref(), |app| app.session.accept_commands(computed))
                 .map_err(|e| e.to_string())
@@ -2622,6 +2623,7 @@ impl SolveApp {
         if let Some(level) = level {
             reply["param_check"] = json!(level.name());
         }
+        crate::control::say_revisions(&mut reply, design_before, self.session.design_revision());
         let _ = req.reply.send(reply);
         ctx.request_repaint();
     }
@@ -4801,9 +4803,11 @@ mod tests {
         job.done = done;
     }
 
-    /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
+    /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next, and with
+    /// whether the design changed for its `revisions`, whose numbers do too.
     fn untimed(v: &Value) -> Value {
         match v {
+            Value::Object(o) if o.contains_key("before") && o.contains_key("after") && o.len() == 2 => json!({"changed": o["after"] != o["before"]}),
             Value::Object(o) => {
                 Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
             }
