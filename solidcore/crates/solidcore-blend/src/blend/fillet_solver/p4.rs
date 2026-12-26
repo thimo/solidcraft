@@ -475,7 +475,13 @@ impl FilletSolver {
         let mut st = c1_setup(ops, &mut cx)?;
 
         // :1582-1867 build the ordered sTsectPnts on one of the two edge uses
-        for which_surf in 0..2 {
+        // Not upstream: on the second one where only the first side rolled onto another face
+        let first_side = usize::from(
+            side_rolled_off(ops, 0)
+                && !side_rolled_off(ops, 1)
+                && !st.edge_curve.is_closed(cx.k, &st.ivl, 0.0)?,
+        );
+        for which_surf in first_side..2 {
             st.tsect_pnts.clear();
             // :1587-1752 trim curve, closed test, split parameter, G1 points, rail ends
             let Some(pass) = c1_collect_points(ops, &mut cx, &mut st, which_surf)? else {
@@ -1707,6 +1713,7 @@ fn c2_sort_points(
     use crate::curve::curve::p1::GlobalPointSolveOptions;
     use crate::geom::geom_utility::p1::line_closest_point;
     use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+    use crate::intersect::surface_intersector::p1::SrfIndex;
     use crate::math::{BIG_DOUBLE, EFF_ZERO};
     crate::profile::profile_scope!(cx.k, "blend::solver::sort_points");
 
@@ -1714,13 +1721,20 @@ fn c2_sort_points(
     let srf = c2_srf_index(which_surf)?;
     let approx_tol_3d = ops.solver().approx_tol_3d;
 
+    // Not upstream: where both sides rolled onto other faces, no trim curve is in the parameters
+    // of the feet ([`side_rolled_off`]), and the ball's centre is dropped to the edge itself, as
+    // the recalculation's 3D test does. A closed edge keeps the trim curve: both its ends are one
+    // point of the edge
+    let on_edge = side_rolled_off(ops, which_surf)
+        && side_rolled_off(ops, 1 - which_surf.min(1))
+        && !st.edge_curve.is_closed(cx.k, &st.ivl, 0.0)?;
+
     let d_scale = st.ivl.min().abs() + st.ivl.max().abs() + 1.0;
     // sProjParams
     let mut proj_params: Vec<f64> = Vec::new();
     for &r in &pass.all {
-        let uv = st.store.get(cx.fillets, r)?.uv_pos(srf);
-        // SmPoint3d sUVPnt(sUV): z = 0
-        let uv_pnt = Point3::new(uv.x, uv.y, 0.0);
+        let tsect = st.store.get(cx.fillets, r)?;
+        let uv = tsect.uv_pos(srf);
 
         // skip points set to -SM_BIG_DOUBLE (upstream's comment says the sort marks
         // them so, but the mark goes to m_dCurveParameter: kept as written)
@@ -1728,8 +1742,17 @@ fn c2_sort_points(
             continue;
         }
 
+        let (curve, uv_pnt) = if on_edge {
+            let first = tsect.uv_pos(SrfIndex::First);
+            ops.setup_offset_values(tsect, None)?;
+            (&st.edge_curve, c2_offset_point(cx.k, ops, first)?)
+        } else {
+            // SmPoint3d sUVPnt(sUV): z = 0
+            (&pass.uv_curve, Point3::new(uv.x, uv.y, 0.0))
+        };
+
         // drop the UV point to pUVCurveFilletedEdge: dT = the drop parameter
-        let solutions = pass.uv_curve.global_point_solve::<NoObject>(
+        let solutions = curve.global_point_solve::<NoObject>(
             cx.k,
             &st.ivl,
             SolverOperation::Minimize,
@@ -1748,7 +1771,7 @@ fn c2_sort_points(
         // a drop to the edge's end point may lie beyond it (the edge needs extending):
         // drop to the tangent extension line instead
         if st.ivl.is_value_on_boundary(t, EFF_ZERO).0 {
-            let pv = pass.uv_curve.evaluate(cx.k, t, 1, true, false)?;
+            let pv = curve.evaluate(cx.k, t, 1, true, false)?;
             let p0 = *pv
                 .first()
                 .ok_or_else(|| invalid("short curve evaluation"))?;
@@ -1769,6 +1792,16 @@ fn c2_sort_points(
         }
     }
     Ok(())
+}
+
+/// Not upstream: whether side `which` of the round rolled onto another face than its edge's own
+/// ([`FilletSolver::rolled_faces`]). Its feet are then in the other face's parameters, and the
+/// trim curve of its edge use in the own face's, so the feet have no order along that curve.
+fn side_rolled_off(ops: &dyn FilletSolverOps, which: usize) -> bool {
+    ops.solver()
+        .rolled_faces
+        .get(which)
+        .is_some_and(Option::is_some)
 }
 
 /// `lWhichSurf` as a `UVPos` index.
